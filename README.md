@@ -9,6 +9,16 @@ use the same renderer as other apps on your machine.
 
 - The Swivly icon shows on the Windows taskbar and in the window switcher
 - Tabs with favicons: open, close, switch, middle-click to close
+- Right-click a tab: duplicate, close, close others, close tabs to the right
+- History page (Ctrl+H) with search and a clear button
+- Downloads page (Ctrl+J) with the file path and an "Open Downloads folder" button
+- Find on page bar (Ctrl+F): Enter for the next match, Shift+Enter for the
+  one before, Esc to close
+- Reopen a closed tab (Ctrl+Shift+T)
+- Zoom per site (Ctrl+= bigger, Ctrl+- smaller, Ctrl+0 reset). The zoom is
+  kept for each site.
+- Export and import your settings and favorites (Settings -> Backup)
+- The session also saves when you open a page, so a crash keeps your tabs
 - Address bar with a padlock icon, a favorites star, and search
 - Favorites bar under the toolbar, and favorite tiles on the new tab page
 - New tab page with a greeting, search box, and your favorite sites
@@ -19,9 +29,10 @@ use the same renderer as other apps on your machine.
   radius, search engine, home page, session restore, and a favorites list
 - Settings and favorites are plain JSON files, so you can edit them by hand
 
-Shortcuts work on every page: `Ctrl+T` new tab, `Ctrl+W` close tab,
-`Ctrl+L` address bar, `Ctrl+R` reload, `Ctrl+D` favorite, `Ctrl+Tab`
-next tab, `Ctrl+,` settings.
+Shortcuts: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Shift+T` reopen tab,
+`Ctrl+L` address bar, `Ctrl+R` reload, `Ctrl+D` favorite, `Ctrl+Tab` next
+tab, `Ctrl+F` find, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+,` settings.
+Zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0`.
 
 ## Run it
 
@@ -54,6 +65,12 @@ each page forwards the keyboard shortcuts.
 - `settings.json` — look and browser settings
 - `bookmarks.json` — favorites (title and URL)
 - `session.json` — open tabs from the last run
+- `history.json` — visited pages (newest first, up to 300)
+- `downloads.json` — recent downloads (up to 50)
+- `zoom.json` — zoom level per site
+- `backup.json` — written by Export, read by Import
+- `extensions/` — your extension folders
+- `extensions.json` — which extensions are turned off
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -92,15 +109,41 @@ In the engine window, click links to move to another page and use the mouse
 wheel to scroll. Pages are fetched over HTTP and HTTPS. Network access uses
 the `ureq` library (not a webview).
 
+It also reads `max-width` and `margin: auto`, so pages like example.com get
+their centred column.
+
 What it does NOT do yet: JavaScript, images, tables, forms, `position`,
-flexbox, grid, float, media queries, cookies, and tabs. It is a starting
-point and will grow one part at a time. The normal Swivly tabs still use
-WebView2 and work as before.
+flexbox, grid, float, media queries, cookies, `vh`/`vw` units, and tabs. It
+is a starting point and will grow one part at a time. The normal Swivly
+tabs still use WebView2 and work as before.
 
 ## Extensions
 
-Extensions are plain folders in `%APPDATA%\Swivly\extensions\`. Each folder
-has a `manifest.json` and its scripts:
+Extensions are plain folders in `%APPDATA%\Swivly\extensions\`.
+
+**Chrome and Edge extensions (unpacked).** Put an unpacked extension folder
+(one with a Chrome `manifest.json`) in that folder. Swivly reads
+`content_scripts`: `matches`, `js`, `css`, and `run_at` (`document_start`
+runs at once; `document_end` and `document_idle` wait for the page to be
+ready). Match patterns work for `<all_urls>`, `*://site.com/*`, and
+`https://*.site.com/path*`.
+
+A small stand-in for `chrome.*` is added before extension code runs:
+`chrome.storage.local` / `chrome.storage.sync` (`get`, `set`, `remove`, with
+callback or Promise), `chrome.runtime` (`id`, `getURL`, `getManifest`,
+`sendMessage` as a no-op, event stubs), `chrome.i18n.getMessage`, and
+`chrome.tabs.query` (returns the current page). Storage lives in the page's
+`localStorage` per site. `browser` is an alias for `chrome`.
+
+This means many simple Chrome and Edge extensions work, for example ones
+that only add CSS or change the page with a content script. These parts do
+NOT work yet: the extension popup, background service worker, options page,
+side panel, `chrome.tabs` control, webRequest blocking, and installing from
+the Chrome Web Store. Chrome Web Store extensions cannot be installed
+directly because WebView2 has no extension system; unpack the file and load
+the folder instead.
+
+**Own simple format.** You can also write a small extension like this:
 
 ```json
 {
@@ -117,10 +160,10 @@ has a `manifest.json` and its scripts:
   head when the page is ready. `js` runs as soon as the page starts, or on
   `DOMContentLoaded` when `runAt` is `end`.
 - In Settings, turn each extension on or off with its checkbox, or press
-  "Open extensions folder" to reach the folder.
+  "Open extensions folder" to reach the folder. The list shows which sites
+  each extension runs on.
 - A change applies to new tabs. Restart Swivly to load it in tabs that are
   already open.
-- These are simple content scripts. Chrome Web Store extensions do not work.
 - An extension can read and change every page you open. Only add ones you
   trust.
 
@@ -142,7 +185,11 @@ button yet.
 ## Not done yet
 
 - No error page. When a page fails, WebView2 shows its own error screen.
-- No history, downloads, tab context menu, or stop button yet.
+- No stop button.
+- No tab dragging, tab groups, vertical tabs, or reader mode yet.
+- No command bar or custom shortcut editor yet.
+- No full Chrome extension API (popup, background, options, Web Store).
+- No JavaScript in the own engine yet.
 - Tabs use the site's `favicon.ico`; sites that serve another icon fall back
   to a letter.
 - Only tested on Windows.

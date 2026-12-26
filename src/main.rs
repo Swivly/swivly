@@ -8,6 +8,7 @@
 
 mod engine;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Cursor;
@@ -108,9 +109,27 @@ struct ExtensionInfo {
     name: String,
     version: String,
     description: String,
+    matches: Vec<String>,
     enabled: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct HistoryEntry {
+    url: String,
+    title: String,
+    time: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DownloadEntry {
+    url: String,
+    path: String,
+    ok: bool,
+    time: u64,
+}
+
+// One manifest format covers our own simple layout (js/css/runAt at top level)
+// and the Chrome / Edge manifest (content_scripts with matches, js, css).
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct ExtensionManifest {
@@ -119,6 +138,19 @@ struct ExtensionManifest {
     description: String,
     js: Vec<String>,
     css: Vec<String>,
+    #[serde(alias = "run_at")]
+    run_at: String,
+    #[serde(rename = "content_scripts", alias = "contentScripts")]
+    content_scripts: Vec<ContentScript>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ContentScript {
+    matches: Vec<String>,
+    js: Vec<String>,
+    css: Vec<String>,
+    #[serde(alias = "run_at")]
     run_at: String,
 }
 
@@ -199,6 +231,84 @@ fn is_web_url(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// The site name for per-site settings (no scheme, no www, no port).
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.").to_ascii_lowercase()
+}
+
+fn load_history() -> Vec<HistoryEntry> {
+    fs::read_to_string(data_dir().join("history.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_history(history: &[HistoryEntry]) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string(history) {
+        let _ = fs::write(dir.join("history.json"), text);
+    }
+}
+
+fn load_downloads() -> Vec<DownloadEntry> {
+    fs::read_to_string(data_dir().join("downloads.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_downloads(items: &[DownloadEntry]) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string(items) {
+        let _ = fs::write(dir.join("downloads.json"), text);
+    }
+}
+
+fn load_zoom() -> HashMap<String, f64> {
+    fs::read_to_string(data_dir().join("zoom.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_zoom(map: &HashMap<String, f64>) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string(map) {
+        let _ = fs::write(dir.join("zoom.json"), text);
+    }
+}
+
+fn downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(profile) = env::var("USERPROFILE") {
+        let p = PathBuf::from(profile).join("Downloads");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let p = PathBuf::from(home).join("Downloads");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    data_dir()
+}
+
 // ---------------------------------------------------------------------------
 // Extensions: plain folders under <data>/extensions with a manifest.json.
 // Each extension can inject CSS and JS into every page.
@@ -245,11 +355,16 @@ fn scan_extensions() -> Vec<ExtensionInfo> {
         let Ok(manifest) = serde_json::from_str::<ExtensionManifest>(&text) else {
             continue;
         };
+        let mut matches: Vec<String> = Vec::new();
+        for cs in &manifest.content_scripts {
+            matches.extend(cs.matches.iter().cloned());
+        }
         list.push(ExtensionInfo {
             enabled: !disabled.contains(&id),
             name: if manifest.name.is_empty() { id.clone() } else { manifest.name },
             version: manifest.version,
             description: manifest.description,
+            matches,
             id,
         });
     }
@@ -257,8 +372,120 @@ fn scan_extensions() -> Vec<ExtensionInfo> {
     list
 }
 
+// Small stand-in for the chrome.* API so simple Chrome and Edge extensions
+// can use storage and runtime calls. Storage is kept in the page's own
+// localStorage. It is not the full API set of Chrome.
+const CHROME_SHIM: &str = r#"(function () {
+  var c = window.chrome = window.chrome || {};
+  if (!c.runtime) c.runtime = {};
+  if (!c.runtime.id) c.runtime.id = 'swivly-extension';
+  if (!c.runtime.getURL) c.runtime.getURL = function (p) { return p; };
+  if (!c.runtime.getManifest) c.runtime.getManifest = function () { return {}; };
+  if (!c.runtime.sendMessage) c.runtime.sendMessage = function () {};
+  if (!c.runtime.onMessage) c.runtime.onMessage = { addListener: function () {} };
+  if (!c.runtime.onInstalled) c.runtime.onInstalled = { addListener: function () {} };
+  if (!c.runtime.lastError) c.runtime.lastError = undefined;
+  if (!c.storage) c.storage = {};
+  function swivlyArea(prefix) {
+    return {
+      get: function (keys, cb) {
+        var out = {};
+        try {
+          if (keys === null || keys === undefined) {
+            for (var i = 0; i < localStorage.length; i++) {
+              var k = localStorage.key(i);
+              if (k && k.indexOf(prefix) === 0) { try { out[k.slice(prefix.length)] = JSON.parse(localStorage.getItem(k)); } catch (e) {} }
+            }
+          } else if (typeof keys === 'string') {
+            var s = localStorage.getItem(prefix + keys);
+            out[keys] = s === null ? undefined : JSON.parse(s);
+          } else if (Array.isArray(keys)) {
+            keys.forEach(function (k) { var s = localStorage.getItem(prefix + k); if (s !== null) out[k] = JSON.parse(s); });
+          } else if (typeof keys === 'object') {
+            Object.keys(keys).forEach(function (k) { var s = localStorage.getItem(prefix + k); out[k] = s === null ? keys[k] : JSON.parse(s); });
+          }
+        } catch (e) {}
+        if (cb) { cb(out); return; }
+        return Promise.resolve(out);
+      },
+      set: function (items, cb) {
+        try { Object.keys(items).forEach(function (k) { localStorage.setItem(prefix + k, JSON.stringify(items[k])); }); } catch (e) {}
+        if (cb) { cb(); return; }
+        return Promise.resolve();
+      },
+      remove: function (keys, cb) {
+        (Array.isArray(keys) ? keys : [keys]).forEach(function (k) { try { localStorage.removeItem(prefix + k); } catch (e) {} });
+        if (cb) cb();
+        return Promise.resolve();
+      }
+    };
+  }
+  if (!c.storage.local) c.storage.local = swivlyArea('swivly-ext:');
+  if (!c.storage.sync) c.storage.sync = swivlyArea('swivly-ext-sync:');
+  if (!c.i18n) c.i18n = { getMessage: function () { return ''; }, getUILanguage: function () { return 'en'; } };
+  if (!c.tabs) c.tabs = {};
+  if (!c.tabs.query) c.tabs.query = function (q, cb) { var r = [{ url: location.href, title: document.title, active: true }]; if (cb) cb(r); };
+  if (!window.browser) window.browser = c;
+})();
+"#;
+
+fn escape_regex(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
+fn wildcard_regex(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch == '*' {
+            out.push_str(".*");
+        } else {
+            if "\\.+*?()|[]{}^$".contains(ch) {
+                out.push('\\');
+            }
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+// Turn a Chrome match pattern into a regex source. Handles <all_urls>,
+// *://host/*, and https://*.example.com/path*.
+fn match_pattern_regex(pattern: &str) -> Option<String> {
+    let p = pattern.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return None;
+    }
+    if p == "<all_urls>" {
+        return Some("^(https?|file)://".to_string());
+    }
+    let (scheme, rest) = p.split_once("://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let scheme_re = if scheme == "*" { "https?".to_string() } else { escape_regex(scheme) };
+    let host_re = if host == "*" || host.is_empty() {
+        "[^/]+".to_string()
+    } else if let Some(suffix) = host.strip_prefix("*.") {
+        format!("([^/]+\\.)*{}", escape_regex(suffix))
+    } else {
+        escape_regex(host)
+    };
+    Some(format!("^{scheme_re}://{host_re}/{}", wildcard_regex(path)))
+}
+
+fn read_extension_file(folder: &std::path::Path, rel: &str) -> String {
+    let rel = rel.trim_start_matches('/');
+    fs::read_to_string(folder.join(rel)).unwrap_or_default()
+}
+
 // Build the script injected into every tab page: each enabled extension's
-// CSS is added to the page head, then its JS runs.
+// CSS is added to the page head, then its JS runs. Chrome and Edge unpacked
+// extensions use content_scripts with matches; our simple format uses js/css.
 fn extensions_script() -> String {
     let disabled = disabled_extension_ids();
     let mut script = String::new();
@@ -280,38 +507,51 @@ fn extensions_script() -> String {
             continue;
         };
 
-        let mut css = String::new();
-        for file in &manifest.css {
-            if let Ok(content) = fs::read_to_string(folder.join(file)) {
-                css.push_str(&content);
-                css.push('\n');
-            }
+        // Each block is (match patterns, run_at, js, css).
+        let mut blocks: Vec<(Vec<String>, String, String, String)> = Vec::new();
+        if !manifest.js.is_empty() || !manifest.css.is_empty() {
+            let js = manifest.js.iter().map(|f| read_extension_file(&folder, f)).collect::<Vec<_>>().join("\n");
+            let css = manifest.css.iter().map(|f| read_extension_file(&folder, f)).collect::<Vec<_>>().join("\n");
+            blocks.push((Vec::new(), manifest.run_at.clone(), js, css));
         }
-        let mut js = String::new();
-        for file in &manifest.js {
-            if let Ok(content) = fs::read_to_string(folder.join(file)) {
-                js.push_str(&content);
-                js.push('\n');
+        for cs in &manifest.content_scripts {
+            let js = cs.js.iter().map(|f| read_extension_file(&folder, f)).collect::<Vec<_>>().join("\n");
+            let css = cs.css.iter().map(|f| read_extension_file(&folder, f)).collect::<Vec<_>>().join("\n");
+            if js.is_empty() && css.is_empty() {
+                continue;
             }
-        }
-        if css.is_empty() && js.is_empty() {
-            continue;
+            blocks.push((cs.matches.clone(), cs.run_at.clone(), js, css));
         }
 
-        let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into());
-        let style_id = serde_json::to_string(&format!("swivly-ext-{id}")).unwrap_or_else(|_| "\"\"".into());
-        // Add the CSS once the page has a head (at DOMContentLoaded).
-        let inject_css = format!(
-            "function swivlyAddCss() {{ try {{ if ({css_json} && !document.getElementById({style_id})) {{ var st = document.createElement('style'); st.id = {style_id}; st.textContent = {css_json}; (document.head || document.documentElement).appendChild(st); }} }} catch (e) {{}} }}\nif (document.readyState === 'loading') {{ document.addEventListener('DOMContentLoaded', swivlyAddCss); }} else {{ swivlyAddCss(); }}"
-        );
-        let js_wrapped = if manifest.run_at == "end" {
-            format!("document.addEventListener('DOMContentLoaded', function () {{\n{js}\n}});")
-        } else {
-            js.clone()
-        };
-        script.push_str(&format!(
-            "/* extension: {id} */\n(function () {{\n{inject_css}\ntry {{\n{js_wrapped}\n}} catch (e) {{ console.error('Swivly extension {id}:', e); }}\n}})();\n"
-        ));
+        for (matches, run_at, js, css) in blocks {
+            if js.trim().is_empty() && css.trim().is_empty() {
+                continue;
+            }
+            let regexes: Vec<String> = matches
+                .iter()
+                .filter_map(|m| match_pattern_regex(m))
+                .map(|r| format!("new RegExp({})", serde_json::to_string(&r).unwrap_or_default()))
+                .collect();
+            let match_check = if regexes.is_empty() {
+                String::new()
+            } else {
+                format!("var pats = [{}]; if (!pats.some(function (r) {{ return r.test(location.href.toLowerCase()); }})) return;", regexes.join(", "))
+            };
+            let id_json = serde_json::to_string(&format!("swivly-ext-{id}")).unwrap_or_else(|_| "\"swivly-ext\"".into());
+            let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into());
+            let inject_css = format!(
+                "function swivlyAddCss() {{ try {{ if ({css_json} && document.head && !document.getElementById({id_json})) {{ var st = document.createElement('style'); st.id = {id_json}; st.textContent = {css_json}; document.head.appendChild(st); }} }} catch (e) {{}} }}\nif (document.readyState === 'loading') {{ document.addEventListener('DOMContentLoaded', swivlyAddCss); }} else {{ swivlyAddCss(); }}"
+            );
+            let late = matches!(run_at.as_str(), "end" | "document_end" | "document_idle");
+            let js_wrapped = if late {
+                format!("document.addEventListener('DOMContentLoaded', function () {{\n{js}\n}});")
+            } else {
+                js.clone()
+            };
+            script.push_str(&format!(
+                "/* extension: {id} */\n(function () {{\n{match_check}\n{CHROME_SHIM}\n{inject_css}\ntry {{\n{js_wrapped}\n}} catch (e) {{ console.error('Swivly extension {id}:', e); }}\n}})();\n"
+            ));
+        }
     }
     script
 }
@@ -389,6 +629,21 @@ enum Command {
     OpenExtensionsFolder,
     OpenEngineDemo,
     OpenEngineTab,
+    HistoryOpen { open: bool },
+    ClearHistory,
+    DownloadsOpen { open: bool },
+    ClearDownloads,
+    OpenDownloadsFolder,
+    ReopenTab,
+    DuplicateTab { id: u32 },
+    CloseOtherTabs { id: u32 },
+    CloseTabsToRight { id: u32 },
+    FindOpen { open: bool },
+    FindInPage { text: String, forward: bool },
+    Zoom { dir: i32 },
+    MenuOpen { open: bool },
+    ExportData,
+    ImportData,
 }
 
 enum UserEvent {
@@ -399,6 +654,7 @@ enum UserEvent {
     NewWindow(u32, String),
     OpenEngine { url: Option<String> },
     EngineLoaded { url: String, result: Result<String, String> },
+    DownloadDone(String, Option<String>, bool),
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +680,14 @@ struct App {
     bookmarks: Vec<Bookmark>,
     extensions: Vec<ExtensionInfo>,
     engine: Option<EngineWindow>,
+    history: Vec<HistoryEntry>,
+    history_open: bool,
+    downloads: Vec<DownloadEntry>,
+    downloads_open: bool,
+    find_open: bool,
+    menu_open: bool,
+    closed_tabs: Vec<String>,
+    zoom: HashMap<String, f64>,
     proxy: EventLoopProxy<UserEvent>,
     quit: bool,
     last_maximized: bool,
@@ -442,10 +706,16 @@ impl App {
 
     fn page_bounds(&self) -> Rect {
         let (width, height) = self.logical_size();
+        // The find bar sits in a thin strip between the chrome and the page.
+        let top = CHROME_HEIGHT + if self.find_open { 40.0 } else { 0.0 };
         Rect {
-            position: LogicalPosition::new(0.0, CHROME_HEIGHT).into(),
-            size: LogicalSize::new(width, (height - CHROME_HEIGHT).max(0.0)).into(),
+            position: LogicalPosition::new(0.0, top).into(),
+            size: LogicalSize::new(width, (height - top).max(0.0)).into(),
         }
+    }
+
+    fn page_visible(&self) -> bool {
+        !self.settings_open && !self.history_open && !self.downloads_open && !self.menu_open
     }
 
     fn full_bounds(&self) -> Rect {
@@ -469,7 +739,7 @@ impl App {
                 position: page.position,
                 size: page.size,
             });
-            let visible = self.active == Some(tab.id) && !self.settings_open && Self::has_page(tab);
+            let visible = self.active == Some(tab.id) && self.page_visible() && Self::has_page(tab);
             let _ = tab.webview.set_visible(visible);
         }
     }
@@ -485,7 +755,7 @@ impl App {
 
     fn focus_active(&self) {
         match self.active_tab() {
-            Some(tab) if !self.settings_open && Self::has_page(tab) => {
+            Some(tab) if self.page_visible() && Self::has_page(tab) => {
                 let _ = tab.webview.focus();
             }
             _ => {
@@ -523,6 +793,16 @@ impl App {
             "settings": self.settings,
             "bookmarks": self.bookmarks,
             "extensions": self.extensions,
+            "history": self.history,
+            "historyOpen": self.history_open,
+            "downloads": self.downloads,
+            "downloadsOpen": self.downloads_open,
+            "findOpen": self.find_open,
+            "menuOpen": self.menu_open,
+            "zoom": self
+                .active_tab()
+                .map(|t| self.zoom.get(&host_of(&t.url)).copied().unwrap_or(1.0))
+                .unwrap_or(1.0),
             "maximized": self.window.is_maximized(),
             "version": APP_VERSION,
         })
@@ -549,6 +829,7 @@ impl App {
         let title_proxy = proxy.clone();
         let popup_proxy = proxy.clone();
         let keys_proxy = proxy.clone();
+        let download_proxy = proxy.clone();
 
         let builder = WebViewBuilder::new()
             .with_bounds(self.page_bounds())
@@ -569,6 +850,13 @@ impl App {
             .with_new_window_req_handler(move |url, _features| {
                 let _ = popup_proxy.send_event(UserEvent::NewWindow(id, url));
                 NewWindowResponse::Deny
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                let _ = download_proxy.send_event(UserEvent::DownloadDone(
+                    url,
+                    path.map(|p| p.to_string_lossy().into_owned()),
+                    ok,
+                ));
             })
             .with_ipc_handler(move |request| {
                 if let Ok(command) = serde_json::from_str::<Command>(request.body()) {
@@ -622,6 +910,13 @@ impl App {
         let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        // Remember the closed page so Ctrl+Shift+T can bring it back.
+        if is_web_url(&self.tabs[pos].url) {
+            self.closed_tabs.push(self.tabs[pos].url.clone());
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
         self.tabs.remove(pos);
 
         if self.tabs.is_empty() {
@@ -793,9 +1088,59 @@ impl App {
 
     fn set_settings_open(&mut self, open: bool) {
         self.settings_open = open;
+        if open {
+            self.history_open = false;
+            self.downloads_open = false;
+            self.menu_open = false;
+        }
         self.layout();
         self.focus_active();
         self.broadcast();
+    }
+
+    fn set_overlay(&mut self, which: &str, open: bool) {
+        match which {
+            "history" => self.history_open = open,
+            "downloads" => self.downloads_open = open,
+            _ => {}
+        }
+        if open {
+            self.settings_open = false;
+            if which != "history" {
+                self.history_open = false;
+            }
+            if which != "downloads" {
+                self.downloads_open = false;
+            }
+            self.menu_open = false;
+        }
+        self.layout();
+        self.focus_active();
+        self.broadcast();
+    }
+
+    // Add a page to history. The newest page is first. Visiting the page that
+    // is already first only updates its title and time.
+    fn record_history(&mut self, url: &str, title: &str) {
+        if !is_web_url(url) {
+            return;
+        }
+        let time = now_secs();
+        if let Some(first) = self.history.first_mut() {
+            if first.url == url {
+                if !title.is_empty() && title != "Untitled" && title != "New Tab" {
+                    first.title = title.to_string();
+                }
+                first.time = time;
+                save_history(&self.history);
+                return;
+            }
+        }
+        self.history.insert(0, HistoryEntry { url: url.to_string(), title: title.to_string(), time });
+        if self.history.len() > 300 {
+            self.history.truncate(300);
+        }
+        save_history(&self.history);
     }
 
     // -----------------------------------------------------------------------
@@ -878,6 +1223,154 @@ impl App {
                 let url = self.active_tab().map(|t| t.url.clone()).filter(|u| !u.is_empty());
                 let _ = self.proxy.send_event(UserEvent::OpenEngine { url });
             }
+            Command::HistoryOpen { open } => self.set_overlay("history", open),
+            Command::DownloadsOpen { open } => self.set_overlay("downloads", open),
+            Command::ClearHistory => {
+                self.history.clear();
+                save_history(&self.history);
+                self.broadcast();
+            }
+            Command::ClearDownloads => {
+                self.downloads.clear();
+                save_downloads(&self.downloads);
+                self.broadcast();
+            }
+            Command::OpenDownloadsFolder => open_folder(&downloads_dir()),
+            Command::ReopenTab => {
+                if let Some(url) = self.closed_tabs.pop() {
+                    self.create_tab(Some(url), true);
+                }
+            }
+            Command::DuplicateTab { id } => {
+                let url = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.url.clone())
+                    .filter(|u| is_web_url(u));
+                self.create_tab(url, true);
+            }
+            Command::CloseOtherTabs { id } => {
+                if self.tabs.iter().any(|t| t.id == id) {
+                    for tab in &self.tabs {
+                        if tab.id != id && is_web_url(&tab.url) {
+                            self.closed_tabs.push(tab.url.clone());
+                        }
+                    }
+                    if self.closed_tabs.len() > 20 {
+                        let extra = self.closed_tabs.len() - 20;
+                        self.closed_tabs.drain(0..extra);
+                    }
+                    self.tabs.retain(|t| t.id == id);
+                    self.active = Some(id);
+                    self.layout();
+                    self.focus_active();
+                    self.broadcast();
+                }
+            }
+            Command::CloseTabsToRight { id } => {
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+                    for tab in &self.tabs[pos + 1..] {
+                        if is_web_url(&tab.url) {
+                            self.closed_tabs.push(tab.url.clone());
+                        }
+                    }
+                    if self.closed_tabs.len() > 20 {
+                        let extra = self.closed_tabs.len() - 20;
+                        self.closed_tabs.drain(0..extra);
+                    }
+                    self.tabs.truncate(pos + 1);
+                    if !self.tabs.iter().any(|t| Some(t.id) == self.active) {
+                        self.active = Some(id);
+                    }
+                    self.layout();
+                    self.focus_active();
+                    self.broadcast();
+                }
+            }
+            Command::FindOpen { open } => {
+                self.find_open = open;
+                self.layout();
+                self.focus_active();
+                self.broadcast();
+            }
+            Command::FindInPage { text, forward } => {
+                if text.is_empty() {
+                    return;
+                }
+                let Some(url) = self.active_tab().map(|t| t.url.clone()) else { return };
+                if !is_web_url(&url) {
+                    return;
+                }
+                let term = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
+                let back = if forward { "false" } else { "true" };
+                let js = format!("window.find({term}, false, {back}, true, false, true, false)");
+                if let Some(tab) = self.active_tab() {
+                    let _ = tab.webview.evaluate_script(&js);
+                }
+            }
+            Command::Zoom { dir } => {
+                let Some(url) = self.active_tab().map(|t| t.url.clone()) else { return };
+                let host = host_of(&url);
+                if host.is_empty() {
+                    return;
+                }
+                let current = self.zoom.get(&host).copied().unwrap_or(1.0);
+                let next = if dir == 0 {
+                    1.0
+                } else if dir > 0 {
+                    (current * 1.1).min(3.0)
+                } else {
+                    (current / 1.1).max(0.3)
+                };
+                let next = (next * 100.0).round() / 100.0;
+                if (next - 1.0).abs() < 0.01 {
+                    self.zoom.remove(&host);
+                } else {
+                    self.zoom.insert(host, next);
+                }
+                save_zoom(&self.zoom);
+                if let Some(tab) = self.active_tab() {
+                    let _ = tab.webview.zoom(next);
+                }
+                self.broadcast();
+            }
+            Command::MenuOpen { open } => {
+                self.menu_open = open;
+                self.layout();
+                self.focus_active();
+                self.broadcast();
+            }
+            Command::ExportData => {
+                let dir = data_dir();
+                let _ = fs::create_dir_all(&dir);
+                let backup = serde_json::json!({
+                    "settings": self.settings,
+                    "bookmarks": self.bookmarks,
+                });
+                if let Ok(text) = serde_json::to_string_pretty(&backup) {
+                    let _ = fs::write(dir.join("backup.json"), text);
+                }
+                self.broadcast();
+            }
+            Command::ImportData => {
+                let dir = data_dir();
+                let Ok(text) = fs::read_to_string(dir.join("backup.json")) else { return };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else { return };
+                if let Some(s) = value.get("settings") {
+                    if let Ok(next) = serde_json::from_value::<Settings>(s.clone()) {
+                        self.settings = next;
+                        save_settings(&self.settings);
+                    }
+                }
+                if let Some(b) = value.get("bookmarks") {
+                    if let Ok(next) = serde_json::from_value::<Vec<Bookmark>>(b.clone()) {
+                        self.bookmarks = next;
+                        save_bookmarks(&self.bookmarks);
+                    }
+                }
+                self.broadcast();
+            }
         }
     }
 
@@ -885,8 +1378,18 @@ impl App {
         match event {
             UserEvent::Command(command) => self.handle_command(command),
             UserEvent::TabTitle(id, title) => {
+                let mut url = String::new();
+                let mut clean = title;
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                    tab.title = if title.is_empty() { String::from("Untitled") } else { title };
+                    clean = if clean.is_empty() { String::from("Untitled") } else { clean };
+                    tab.title = clean.clone();
+                    url = tab.url.clone();
+                }
+                if let Some(first) = self.history.first_mut() {
+                    if first.url == url && !clean.is_empty() && clean != "Untitled" && first.title != clean {
+                        first.title = clean;
+                        save_history(&self.history);
+                    }
                 }
                 self.broadcast();
             }
@@ -895,11 +1398,18 @@ impl App {
                     return;
                 }
                 let mut found = false;
+                let mut title = String::new();
+                let factor = self.zoom.get(&host_of(&url)).copied().unwrap_or(1.0);
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                    tab.url = url;
+                    tab.url = url.clone();
+                    title = tab.title.clone();
+                    let _ = tab.webview.zoom(factor);
                     found = true;
                 }
                 if found {
+                    self.record_history(&url, &title);
+                    // Save the session now too, so a crash does not lose tabs.
+                    self.save_session();
                     self.layout();
                     self.broadcast();
                 }
@@ -916,6 +1426,17 @@ impl App {
                 }
             }
             UserEvent::OpenEngine { .. } => {}
+            UserEvent::DownloadDone(url, path, ok) => {
+                self.downloads.insert(
+                    0,
+                    DownloadEntry { url, path: path.unwrap_or_default(), ok, time: now_secs() },
+                );
+                if self.downloads.len() > 50 {
+                    self.downloads.truncate(50);
+                }
+                save_downloads(&self.downloads);
+                self.broadcast();
+            }
             UserEvent::EngineLoaded { url, result } => {
                 if let Some(eng) = self.engine.as_mut() {
                     if eng.url == url {
@@ -1189,6 +1710,14 @@ fn main() -> wry::Result<()> {
         bookmarks: load_bookmarks(),
         extensions: scan_extensions(),
         engine: None,
+        history: load_history(),
+        history_open: false,
+        downloads: load_downloads(),
+        downloads_open: false,
+        find_open: false,
+        menu_open: false,
+        closed_tabs: Vec::new(),
+        zoom: load_zoom(),
         proxy,
         quit: false,
         last_maximized: false,

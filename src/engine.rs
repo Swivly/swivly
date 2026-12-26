@@ -145,6 +145,9 @@ struct Style {
     border_right: bool,
     border_bottom: bool,
     border_left: bool,
+    max_width: f64,
+    ml_auto: bool,
+    mr_auto: bool,
 }
 
 impl Default for Style {
@@ -173,6 +176,9 @@ impl Default for Style {
             border_right: true,
             border_bottom: true,
             border_left: true,
+            max_width: 0.0,
+            ml_auto: false,
+            mr_auto: false,
         }
     }
 }
@@ -232,34 +238,51 @@ fn parse_decls(body: &str) -> Vec<(String, String)> {
 }
 
 fn expand_box(style: &mut Style, top: u32, value: &str, base: f64) {
-    let vals: Vec<Option<f64>> = value.split_whitespace().map(|v| parse_len(v, base)).collect();
-    if vals.is_empty() {
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    if tokens.is_empty() {
         return;
     }
-    let get = |i: usize| -> Option<f64> {
-        match vals.len() {
-            1 => vals[0],
-            2 => vals[i % 2],
+    let pick = |i: usize| -> &str {
+        match tokens.len() {
+            1 => tokens[0],
+            2 => tokens[i % 2],
             3 => match i {
-                0 => vals[0],
-                2 => vals[2],
-                _ => vals[1],
+                0 => tokens[0],
+                2 => tokens[2],
+                _ => tokens[1],
             },
-            _ => vals[i.min(3)],
+            _ => tokens[i.min(3)],
         }
     };
-    let sides = [get(0), get(1), get(2), get(3)];
-    for (k, v) in sides.iter().enumerate() {
-        if let Some(v) = v {
+    for k in 0..4 {
+        let raw = pick(k);
+        // "auto" only means something for the left and right margins.
+        if top == 0 && (k == 1 || k == 3) {
+            if raw.eq_ignore_ascii_case("auto") {
+                if k == 1 {
+                    style.mr_auto = true;
+                    style.mr = 0.0;
+                } else {
+                    style.ml_auto = true;
+                    style.ml = 0.0;
+                }
+                continue;
+            } else if k == 1 {
+                style.mr_auto = false;
+            } else {
+                style.ml_auto = false;
+            }
+        }
+        if let Some(v) = parse_len(raw, base) {
             match (top, k) {
-                (0, 0) => style.mt = *v,
-                (0, 1) => style.mr = *v,
-                (0, 2) => style.mb = *v,
-                (0, 3) => style.ml = *v,
-                (1, 0) => style.pt = *v,
-                (1, 1) => style.pr = *v,
-                (1, 2) => style.pb = *v,
-                (1, 3) => style.pl = *v,
+                (0, 0) => style.mt = v,
+                (0, 1) => style.mr = v,
+                (0, 2) => style.mb = v,
+                (0, 3) => style.ml = v,
+                (1, 0) => style.pt = v,
+                (1, 1) => style.pr = v,
+                (1, 2) => style.pb = v,
+                (1, 3) => style.pl = v,
                 _ => {}
             }
         }
@@ -340,19 +363,34 @@ fn apply_decl(style: &mut Style, parent: &Style, prop: &str, value: &str) {
                 style.mt = n;
             }
         }
-        "margin-right" => {
-            if let Some(n) = parse_len(&low, style.font_size) {
-                style.mr = n;
-            }
-        }
         "margin-bottom" => {
             if let Some(n) = parse_len(&low, style.font_size) {
                 style.mb = n;
             }
         }
         "margin-left" => {
-            if let Some(n) = parse_len(&low, style.font_size) {
+            if low == "auto" {
+                style.ml_auto = true;
+                style.ml = 0.0;
+            } else if let Some(n) = parse_len(&low, style.font_size) {
                 style.ml = n;
+                style.ml_auto = false;
+            }
+        }
+        "margin-right" => {
+            if low == "auto" {
+                style.mr_auto = true;
+                style.mr = 0.0;
+            } else if let Some(n) = parse_len(&low, style.font_size) {
+                style.mr = n;
+                style.mr_auto = false;
+            }
+        }
+        "max-width" => {
+            if low != "none" {
+                if let Some(n) = parse_len(&low, style.font_size) {
+                    style.max_width = n.max(0.0);
+                }
             }
         }
         "padding-top" => {
@@ -1437,9 +1475,17 @@ impl Layouter<'_> {
         let br = if s.border_right { bw } else { 0.0 };
         let bb = if s.border_bottom { bw } else { 0.0 };
         let bl = if s.border_left { bw } else { 0.0 };
-        let box_x = x + s.ml;
+        let available = (width - s.ml - s.mr).max(0.0);
+        let box_w = if s.max_width > 0.0 { available.min(s.max_width) } else { available };
+        let auto_left = if s.ml_auto && s.mr_auto {
+            ((available - box_w) / 2.0).max(0.0)
+        } else if s.ml_auto {
+            (available - box_w).max(0.0)
+        } else {
+            0.0
+        };
+        let box_x = x + s.ml + auto_left;
         let box_y = y + s.mt;
-        let box_w = (width - s.ml - s.mr).max(0.0);
         let content_x = box_x + bl + s.pl;
         let content_w = (box_w - bl - br - s.pl - s.pr).max(0.0);
 
