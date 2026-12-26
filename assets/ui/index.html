@@ -123,7 +123,7 @@ body.maximized .resize-handle { display: none; }
 
 /* New tab page */
 #newtab { display: flex; flex-direction: column; align-items: center; justify-content: center; background: var(--bg); }
-.newtab-inner { display: flex; flex-direction: column; align-items: center; width: 100%; padding: 0 24px; }
+.newtab-inner { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; width: 100%; padding: 0 24px; }
 .greeting { margin: 0 0 22px; font-size: 26px; font-weight: 600; letter-spacing: -0.3px; }
 #newtab-form { width: min(560px, 100%); height: 46px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; transition: border-color 0.12s; }
 #newtab-form:focus-within { border-color: var(--accent); }
@@ -141,7 +141,28 @@ body.maximized .resize-handle { display: none; }
 .tile .fav-icon .letter { font-size: 15px; }
 .tile-title { width: 100%; font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tiles-empty { margin: 26px 0 0; color: var(--muted); font-size: 12.5px; }
-.foot { position: absolute; bottom: 12px; margin: 0; color: var(--muted); font-size: 12px; }
+.foot { position: absolute; bottom: 12px; z-index: 1; margin: 0; color: var(--muted); font-size: 12px; }
+
+/* Animated backgrounds for the new tab page (Settings -> Background) */
+#newtab { overflow: hidden; }
+#newtab::before, #newtab::after { content: ''; position: absolute; pointer-events: none; }
+
+body[data-bg='aurora'] #newtab::before,
+body[data-bg='aurora'] #newtab::after { width: 58vmax; height: 58vmax; border-radius: 50%; filter: blur(90px); opacity: 0.32; }
+body[data-bg='aurora'] #newtab::before { background: var(--accent); left: -14vmax; top: -18vmax; animation: aurora-a 18s ease-in-out infinite alternate; }
+body[data-bg='aurora'] #newtab::after { background: color-mix(in srgb, var(--accent) 45%, #23d3ee); right: -14vmax; bottom: -22vmax; animation: aurora-b 23s ease-in-out infinite alternate; }
+@keyframes aurora-a { from { transform: translate(0, 0) scale(1); } to { transform: translate(20vmax, 14vmax) scale(1.25); } }
+@keyframes aurora-b { from { transform: translate(0, 0) scale(1.1); } to { transform: translate(-18vmax, -14vmax) scale(0.85); } }
+
+body[data-bg='waves'] #newtab::before { inset: 0; background: linear-gradient(115deg, transparent 18%, color-mix(in srgb, var(--accent) 24%, transparent) 38%, transparent 55%, color-mix(in srgb, var(--accent) 13%, transparent) 72%, transparent 90%); background-size: 300% 300%; animation: waves 16s ease-in-out infinite alternate; }
+@keyframes waves { from { background-position: 0% 40%; } to { background-position: 100% 60%; } }
+
+body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; background-image: radial-gradient(color-mix(in srgb, var(--accent) 60%, transparent) 1.3px, transparent 1.8px), radial-gradient(color-mix(in srgb, var(--text) 35%, transparent) 1px, transparent 1.5px); background-size: 120px 120px, 190px 190px; background-position: 0 0, 60px 40px; animation: drift 34s linear infinite; }
+@keyframes drift { from { transform: translateY(0); } to { transform: translateY(120px); } }
+
+@media (prefers-reduced-motion: reduce) {
+  #newtab::before, #newtab::after { animation: none !important; }
+}
 
 /* Settings page */
 #settings { padding: 24px 16px; overflow-y: auto; background: var(--bg); }
@@ -171,6 +192,13 @@ body.maximized .resize-handle { display: none; }
 .fav-name { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fav-url { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fav-none { margin: 8px 0; color: var(--muted); font-size: 12.5px; }
+.ext-row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.ext-row:last-child { border-bottom: 0; }
+.ext-row input[type='checkbox'] { width: 16px; height: 16px; margin-top: 2px; accent-color: var(--accent); }
+.ext-info { flex: 1 1 auto; min-width: 0; }
+.ext-name { font-size: 13.5px; font-weight: 600; }
+.ext-desc { font-size: 12px; color: var(--muted); }
+.ext-actions { display: flex; gap: 8px; margin-top: 10px; }
 .settings-foot { display: flex; justify-content: flex-end; padding: 12px 20px; border-top: 1px solid var(--border); }
 </style>
 </head>
@@ -253,6 +281,15 @@ body.maximized .resize-handle { display: none; }
           </select>
         </div>
         <div class="field">
+          <label for="set-background">New tab background</label>
+          <select id="set-background">
+            <option value="aurora">Aurora</option>
+            <option value="waves">Waves</option>
+            <option value="drift">Drift</option>
+            <option value="none">Plain</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="set-accent">Accent color</label>
           <div class="control-row">
             <input id="set-accent" type="color">
@@ -297,6 +334,14 @@ body.maximized .resize-handle { display: none; }
         <h3>Favorites</h3>
         <div id="fav-list" class="fav-list"></div>
 
+        <h3>Extensions</h3>
+        <div id="ext-list" class="ext-list"></div>
+        <p class="fav-none">Extensions are folders with a manifest.json. Changes apply to new tabs; open tabs keep the old ones until you restart.</p>
+        <div class="ext-actions">
+          <button id="ext-open" class="ghost">Open extensions folder</button>
+          <button id="ext-reload" class="ghost">Reload list</button>
+        </div>
+
         <h3>About</h3>
         <p class="muted small" style="margin:6px 0">Swivly <span id="version">0.1.0</span> &middot; MIT license &middot; github.com/Swivly/swivly</p>
         <button id="repo-open" class="ghost">Open the repository</button>
@@ -331,6 +376,7 @@ const ui = {
   theme: $('set-theme'), accent: $('set-accent'), accentValue: $('accent-value'), radius: $('set-radius'), radiusValue: $('radius-value'),
   customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
+  background: $('set-background'), extList: $('ext-list'), extOpen: $('ext-open'), extReload: $('ext-reload'),
 };
 
 let state = null;
@@ -360,6 +406,7 @@ function applyTheme() {
   const s = state.settings;
   const root = document.documentElement.style;
   document.body.dataset.theme = s.theme;
+  document.body.dataset.bg = s.background || 'none';
   root.setProperty('--accent', s.accent);
   root.setProperty('--radius', Number(s.radius) + 'px');
   root.setProperty('--custom-bg', s.customBg);
@@ -533,6 +580,38 @@ function renderTiles() {
   }
 }
 
+function renderExtensions() {
+  ui.extList.textContent = '';
+  const list = state.extensions || [];
+  if (!list.length) {
+    const none = document.createElement('p');
+    none.className = 'fav-none';
+    none.textContent = 'No extensions yet. Open the folder, add one, then press Reload list.';
+    ui.extList.appendChild(none);
+    return;
+  }
+  for (const ext of list) {
+    const row = document.createElement('div');
+    row.className = 'ext-row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = !!ext.enabled;
+    box.title = ext.enabled ? 'On' : 'Off';
+    box.addEventListener('change', () => send({ cmd: 'toggleExtension', id: ext.id, enabled: box.checked }));
+    const info = document.createElement('div');
+    info.className = 'ext-info';
+    const name = document.createElement('div');
+    name.className = 'ext-name';
+    name.textContent = ext.version ? ext.name + ' ' + ext.version : ext.name;
+    const desc = document.createElement('div');
+    desc.className = 'ext-desc';
+    desc.textContent = ext.description || ext.id;
+    info.append(name, desc);
+    row.append(box, info);
+    ui.extList.appendChild(row);
+  }
+}
+
 function renderFavList() {
   ui.favList.textContent = '';
   if (!state.bookmarks.length) {
@@ -591,6 +670,7 @@ function setValue(el, value) {
 function renderSettings() {
   const s = state.settings;
   setValue(ui.theme, s.theme);
+  setValue(ui.background, s.background || 'none');
   setValue(ui.accent, s.accent);
   ui.accentValue.textContent = s.accent;
   setValue(ui.radius, s.radius);
@@ -617,6 +697,7 @@ function render() {
   renderTiles();
   renderSettings();
   renderFavList();
+  renderExtensions();
 }
 
 ui.newTab.addEventListener('click', () => send({ cmd: 'newTab' }));
@@ -646,6 +727,8 @@ ui.settingsBtn.addEventListener('click', () => send({ cmd: 'settingsOpen', open:
 ui.settingsClose.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
 ui.settingsDone.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
 ui.repoOpen.addEventListener('click', () => send({ cmd: 'openRepo' }));
+ui.extOpen.addEventListener('click', () => send({ cmd: 'openExtensionsFolder' }));
+ui.extReload.addEventListener('click', () => send({ cmd: 'reloadExtensions' }));
 
 ui.addressForm.addEventListener('submit', (event) => {
   event.preventDefault();
@@ -680,6 +763,7 @@ function bindSetting(el, key, read, event = 'change') {
 }
 
 bindSetting(ui.theme, 'theme', (el) => el.value);
+bindSetting(ui.background, 'background', (el) => el.value);
 bindSetting(ui.accent, 'accent', (el) => el.value, 'input');
 bindSetting(ui.radius, 'radius', (el) => Number(el.value), 'input');
 bindSetting(ui.customBg, 'customBg', (el) => el.value, 'input');

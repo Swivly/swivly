@@ -6,13 +6,14 @@
 
 use std::env;
 use std::fs;
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{ResizeDirection, Window, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
@@ -65,6 +66,7 @@ struct Settings {
     search_engine: String,
     homepage: String,
     restore_session: bool,
+    background: String,
 }
 
 impl Default for Settings {
@@ -79,6 +81,7 @@ impl Default for Settings {
             search_engine: "bing".into(),
             homepage: "newtab".into(),
             restore_session: true,
+            background: "aurora".into(),
         }
     }
 }
@@ -87,6 +90,26 @@ impl Default for Settings {
 struct Bookmark {
     title: String,
     url: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ExtensionInfo {
+    id: String,
+    name: String,
+    version: String,
+    description: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ExtensionManifest {
+    name: String,
+    version: String,
+    description: String,
+    js: Vec<String>,
+    css: Vec<String>,
+    run_at: String,
 }
 
 fn search_prefix(engine: &str) -> &'static str {
@@ -167,6 +190,160 @@ fn is_web_url(url: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Extensions: plain folders under <data>/extensions with a manifest.json.
+// Each extension can inject CSS and JS into every page.
+// ---------------------------------------------------------------------------
+
+fn extensions_dir() -> PathBuf {
+    data_dir().join("extensions")
+}
+
+fn disabled_extension_ids() -> Vec<String> {
+    fs::read_to_string(data_dir().join("extensions.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("disabled")?.as_array().cloned())
+        .map(|ids| ids.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+fn save_disabled_extensions(disabled: &[String]) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(
+        dir.join("extensions.json"),
+        serde_json::json!({ "disabled": disabled }).to_string(),
+    );
+}
+
+fn scan_extensions() -> Vec<ExtensionInfo> {
+    let disabled = disabled_extension_ids();
+    let mut list = Vec::new();
+    let Ok(entries) = fs::read_dir(extensions_dir()) else {
+        return list;
+    };
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(entry.path().join("manifest.json")) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<ExtensionManifest>(&text) else {
+            continue;
+        };
+        list.push(ExtensionInfo {
+            enabled: !disabled.contains(&id),
+            name: if manifest.name.is_empty() { id.clone() } else { manifest.name },
+            version: manifest.version,
+            description: manifest.description,
+            id,
+        });
+    }
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list
+}
+
+// Build the script injected into every tab page: each enabled extension's
+// CSS is added to the page head, then its JS runs.
+fn extensions_script() -> String {
+    let disabled = disabled_extension_ids();
+    let mut script = String::new();
+    let Ok(entries) = fs::read_dir(extensions_dir()) else {
+        return script;
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if disabled.contains(&id) {
+            continue;
+        }
+        let folder = entry.path();
+        let Ok(text) = fs::read_to_string(folder.join("manifest.json")) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<ExtensionManifest>(&text) else {
+            continue;
+        };
+
+        let mut css = String::new();
+        for file in &manifest.css {
+            if let Ok(content) = fs::read_to_string(folder.join(file)) {
+                css.push_str(&content);
+                css.push('\n');
+            }
+        }
+        let mut js = String::new();
+        for file in &manifest.js {
+            if let Ok(content) = fs::read_to_string(folder.join(file)) {
+                js.push_str(&content);
+                js.push('\n');
+            }
+        }
+        if css.is_empty() && js.is_empty() {
+            continue;
+        }
+
+        let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into());
+        let style_id = serde_json::to_string(&format!("swivly-ext-{id}")).unwrap_or_else(|_| "\"\"".into());
+        // Add the CSS once the page has a head (at DOMContentLoaded).
+        let inject_css = format!(
+            "function swivlyAddCss() {{ try {{ if ({css_json} && !document.getElementById({style_id})) {{ var st = document.createElement('style'); st.id = {style_id}; st.textContent = {css_json}; (document.head || document.documentElement).appendChild(st); }} }} catch (e) {{}} }}\nif (document.readyState === 'loading') {{ document.addEventListener('DOMContentLoaded', swivlyAddCss); }} else {{ swivlyAddCss(); }}"
+        );
+        let js_wrapped = if manifest.run_at == "end" {
+            format!("document.addEventListener('DOMContentLoaded', function () {{\n{js}\n}});")
+        } else {
+            js.clone()
+        };
+        script.push_str(&format!(
+            "/* extension: {id} */\n(function () {{\n{inject_css}\ntry {{\n{js_wrapped}\n}} catch (e) {{ console.error('Swivly extension {id}:', e); }}\n}})();\n"
+        ));
+    }
+    script
+}
+
+fn open_folder(path: &std::path::Path) {
+    let _ = fs::create_dir_all(path);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn load_window_icon() -> Option<Icon> {
+    let bytes = include_bytes!("../assets/branding/swivly-pfp.png");
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for px in data.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+// ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
 
@@ -197,6 +374,9 @@ enum Command {
     MinimizeWindow,
     ToggleMaximize,
     CloseWindow,
+    ToggleExtension { id: String, enabled: bool },
+    ReloadExtensions,
+    OpenExtensionsFolder,
 }
 
 enum UserEvent {
@@ -228,6 +408,7 @@ struct App {
     settings_open: bool,
     settings: Settings,
     bookmarks: Vec<Bookmark>,
+    extensions: Vec<ExtensionInfo>,
     proxy: EventLoopProxy<UserEvent>,
     quit: bool,
     last_maximized: bool,
@@ -326,6 +507,7 @@ impl App {
             "settingsOpen": self.settings_open,
             "settings": self.settings,
             "bookmarks": self.bookmarks,
+            "extensions": self.extensions,
             "maximized": self.window.is_maximized(),
             "version": APP_VERSION,
         })
@@ -357,7 +539,7 @@ impl App {
             .with_bounds(self.page_bounds())
             .with_visible(false)
             .with_devtools(cfg!(debug_assertions))
-            .with_initialization_script(SHORTCUT_SCRIPT)
+            .with_initialization_script(format!("{SHORTCUT_SCRIPT}\n{}", extensions_script()))
             .with_document_title_changed_handler(move |title| {
                 let _ = title_proxy.send_event(UserEvent::TabTitle(id, title));
             })
@@ -658,6 +840,22 @@ impl App {
                 self.broadcast();
             }
             Command::CloseWindow => self.quit = true,
+            Command::ToggleExtension { id, enabled } => {
+                let mut disabled = disabled_extension_ids();
+                if enabled {
+                    disabled.retain(|d| d != &id);
+                } else if !disabled.contains(&id) {
+                    disabled.push(id);
+                }
+                save_disabled_extensions(&disabled);
+                self.extensions = scan_extensions();
+                self.broadcast();
+            }
+            Command::ReloadExtensions => {
+                self.extensions = scan_extensions();
+                self.broadcast();
+            }
+            Command::OpenExtensionsFolder => open_folder(&extensions_dir()),
         }
     }
 
@@ -737,6 +935,7 @@ fn main() -> wry::Result<()> {
     let window = WindowBuilder::new()
         .with_title(APP_NAME)
         .with_decorations(false)
+        .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1280.0, 840.0))
         .with_min_inner_size(LogicalSize::new(680.0, 460.0))
         .build(&event_loop)
@@ -773,6 +972,7 @@ fn main() -> wry::Result<()> {
         settings_open: false,
         settings,
         bookmarks: load_bookmarks(),
+        extensions: scan_extensions(),
         proxy,
         quit: false,
         last_maximized: false,

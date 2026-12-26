@@ -7,6 +7,7 @@ use the same renderer as other apps on your machine.
 
 ## What it does now
 
+- The Swivly icon shows on the Windows taskbar and in the window switcher
 - Tabs with favicons: open, close, switch, middle-click to close
 - Address bar with a padlock icon, a favorites star, and search
 - Favorites bar under the toolbar, and favorite tiles on the new tab page
@@ -60,9 +61,44 @@ each page forwards the keyboard shortcuts.
 | `accent` | `#4a9eff` | Any `#rrggbb` color |
 | `radius` | `8` | Pixels, 0 to 20 |
 | `customBg`, `customSurface`, `customText` | dark grays | Used by the `custom` theme |
+| `background` | `aurora` | `aurora`, `waves`, `drift`, `none` (new tab page) |
 | `searchEngine` | `bing` | `bing`, `duckduckgo`, `google`, `brave`, `startpage` |
 | `homepage` | `newtab` | `newtab` or a URL |
 | `restoreSession` | `true` | Reopen tabs on start |
+
+## Extensions
+
+Extensions are plain folders in `%APPDATA%\Swivly\extensions\`. Each folder
+has a `manifest.json` and its scripts:
+
+```json
+{
+  "name": "Dark scrollbars",
+  "version": "1.0",
+  "description": "Makes scrollbars dark on every site.",
+  "js": ["content.js"],
+  "css": ["style.css"],
+  "runAt": "end"
+}
+```
+
+- `js` and `css` list files in the same folder. `css` is added to the page
+  head when the page is ready. `js` runs as soon as the page starts, or on
+  `DOMContentLoaded` when `runAt` is `end`.
+- In Settings, turn each extension on or off with its checkbox, or press
+  "Open extensions folder" to reach the folder.
+- A change applies to new tabs. Restart Swivly to load it in tabs that are
+  already open.
+- These are simple content scripts. Chrome Web Store extensions do not work.
+- An extension can read and change every page you open. Only add ones you
+  trust.
+
+## New tab background
+
+Settings -> New tab background has four choices: Aurora (two soft color
+blobs that slowly drift), Waves (a slow moving light band), Drift (small
+dots moving up), and Plain. Animation stops if Windows "Show animations"
+is off.
 
 ## Window frame
 
