@@ -342,6 +342,13 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
           <button id="ext-reload" class="ghost">Reload list</button>
         </div>
 
+        <h3>Own engine (preview)</h3>
+        <p class="fav-none">A small page renderer built in Swivly. It has its own HTML and CSS code. It does not use WebView2. It opens in its own window.</p>
+        <div class="ext-actions">
+          <button id="eng-demo" class="ghost">Open demo page</button>
+          <button id="eng-tab" class="ghost">Open this tab in the engine</button>
+        </div>
+
         <h3>About</h3>
         <p class="muted small" style="margin:6px 0">Swivly <span id="version">0.1.0</span> &middot; MIT license &middot; github.com/Swivly/swivly</p>
         <button id="repo-open" class="ghost">Open the repository</button>
@@ -377,6 +384,7 @@ const ui = {
   customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
   background: $('set-background'), extList: $('ext-list'), extOpen: $('ext-open'), extReload: $('ext-reload'),
+  engDemo: $('eng-demo'), engTab: $('eng-tab'),
 };
 
 let state = null;
@@ -729,6 +737,8 @@ ui.settingsDone.addEventListener('click', () => send({ cmd: 'settingsOpen', open
 ui.repoOpen.addEventListener('click', () => send({ cmd: 'openRepo' }));
 ui.extOpen.addEventListener('click', () => send({ cmd: 'openExtensionsFolder' }));
 ui.extReload.addEventListener('click', () => send({ cmd: 'reloadExtensions' }));
+ui.engDemo.addEventListener('click', () => send({ cmd: 'openEngineDemo' }));
+ui.engTab.addEventListener('click', () => send({ cmd: 'openEngineTab' }));
 
 ui.addressForm.addEventListener('submit', (event) => {
   event.preventDefault();

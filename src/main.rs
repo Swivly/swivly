@@ -1,8 +1,12 @@
 // Swivly: a small browser built on the system webview (WebView2, WKWebView, WebKitGTK).
 // The UI is one webview that fills the window. Each tab is a child webview
 // placed below the browser chrome (tab strip, toolbar, favorites bar).
+// Swivly also has its own small page engine (see engine.rs). It is a preview
+// and opens in its own window.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod engine;
 
 use std::env;
 use std::fs;
@@ -12,8 +16,14 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
+#[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HWND;
+#[cfg(windows)]
+use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, ValidateRect};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
@@ -377,6 +387,8 @@ enum Command {
     ToggleExtension { id: String, enabled: bool },
     ReloadExtensions,
     OpenExtensionsFolder,
+    OpenEngineDemo,
+    OpenEngineTab,
 }
 
 enum UserEvent {
@@ -385,6 +397,8 @@ enum UserEvent {
     TabUrl(u32, String),
     TabLoad(u32, bool),
     NewWindow(u32, String),
+    OpenEngine { url: Option<String> },
+    EngineLoaded { url: String, result: Result<String, String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +423,7 @@ struct App {
     settings: Settings,
     bookmarks: Vec<Bookmark>,
     extensions: Vec<ExtensionInfo>,
+    engine: Option<EngineWindow>,
     proxy: EventLoopProxy<UserEvent>,
     quit: bool,
     last_maximized: bool,
@@ -856,6 +871,13 @@ impl App {
                 self.broadcast();
             }
             Command::OpenExtensionsFolder => open_folder(&extensions_dir()),
+            Command::OpenEngineDemo => {
+                let _ = self.proxy.send_event(UserEvent::OpenEngine { url: None });
+            }
+            Command::OpenEngineTab => {
+                let url = self.active_tab().map(|t| t.url.clone()).filter(|u| !u.is_empty());
+                let _ = self.proxy.send_event(UserEvent::OpenEngine { url });
+            }
         }
     }
 
@@ -893,6 +915,25 @@ impl App {
                     self.create_tab(Some(url), true);
                 }
             }
+            UserEvent::OpenEngine { .. } => {}
+            UserEvent::EngineLoaded { url, result } => {
+                if let Some(eng) = self.engine.as_mut() {
+                    if eng.url == url {
+                        match result {
+                            Ok(html) => eng.set_html(&html, &url),
+                            Err(err) => eng.set_html(&engine::error_html(&err), &url),
+                        }
+                        eng.window.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_engine(&mut self, event_loop: &EventLoopWindowTarget<UserEvent>, url: Option<String>) {
+        match self.engine.as_mut() {
+            Some(eng) => eng.load(url, &self.proxy),
+            None => self.engine = EngineWindow::new(event_loop, &self.proxy, url),
         }
     }
 
@@ -922,6 +963,180 @@ fn url_encode(text: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Own engine preview window
+// ---------------------------------------------------------------------------
+
+struct EngineWindow {
+    window: Window,
+    url: String,
+    base: String,
+    html: String,
+    layout: engine::Layout,
+    painter: engine::Painter,
+    scroll: f64,
+    width_css: f64,
+    height_css: f64,
+    cursor: (f64, f64),
+}
+
+impl EngineWindow {
+    fn new(
+        event_loop: &EventLoopWindowTarget<UserEvent>,
+        proxy: &EventLoopProxy<UserEvent>,
+        url: Option<String>,
+    ) -> Option<Self> {
+        let window = WindowBuilder::new()
+            .with_title("Swivly Engine")
+            .with_window_icon(load_window_icon())
+            .with_inner_size(LogicalSize::new(960.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(420.0, 300.0))
+            .build(event_loop)
+            .ok()?;
+        let mut eng = EngineWindow {
+            window,
+            url: String::new(),
+            base: String::new(),
+            html: String::new(),
+            layout: engine::Layout {
+                cmds: Vec::new(),
+                links: Vec::new(),
+                height: 0.0,
+                bg: 0xffffff,
+                title: String::new(),
+            },
+            painter: engine::Painter::new(),
+            scroll: 0.0,
+            width_css: 800.0,
+            height_css: 600.0,
+            cursor: (0.0, 0.0),
+        };
+        eng.load(url, proxy);
+        Some(eng)
+    }
+
+    fn load(&mut self, url: Option<String>, proxy: &EventLoopProxy<UserEvent>) {
+        self.scroll = 0.0;
+        match url {
+            None => {
+                self.url = String::new();
+                self.base = String::new();
+                self.relayout_with(engine::DEMO_HTML);
+                self.window.set_title("Swivly Engine - demo");
+            }
+            Some(target) => {
+                self.url = target.clone();
+                self.base = target.clone();
+                self.relayout_with(engine::LOADING_HTML);
+                self.window.set_title(&format!("Swivly Engine - {target}"));
+                let proxy = proxy.clone();
+                let for_thread = target.clone();
+                std::thread::spawn(move || {
+                    let result = fetch_page(&for_thread);
+                    let _ = proxy.send_event(UserEvent::EngineLoaded { url: for_thread, result });
+                });
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn set_html(&mut self, html: &str, base: &str) {
+        self.base = base.to_string();
+        self.scroll = 0.0;
+        self.relayout_with(html);
+        let name = if self.layout.title.is_empty() { self.url.clone() } else { self.layout.title.clone() };
+        self.window.set_title(&format!("Swivly Engine - {name}"));
+    }
+
+    fn relayout_with(&mut self, html: &str) {
+        self.html = html.to_string();
+        #[cfg(windows)]
+        {
+            let hwnd = self.window.hwnd() as HWND;
+            let hdc = unsafe { GetDC(hwnd) };
+            self.layout = engine::layout_document(
+                html,
+                self.width_css,
+                &self.base,
+                &mut self.painter,
+                hdc,
+                self.window.scale_factor(),
+            );
+            unsafe { ReleaseDC(hwnd, hdc) };
+        }
+        #[cfg(not(windows))]
+        {
+            self.layout = engine::layout_document(
+                html,
+                self.width_css,
+                &self.base,
+                &mut self.painter,
+                0,
+                self.window.scale_factor(),
+            );
+        }
+        let max_scroll = (self.layout.height - self.height_css).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+    }
+
+    fn relayout(&mut self) {
+        let scale = self.window.scale_factor();
+        let size = self.window.inner_size();
+        self.width_css = (size.width as f64 / scale).max(1.0);
+        self.height_css = (size.height as f64 / scale).max(1.0);
+        let source = self.html.clone();
+        self.relayout_with(&source);
+    }
+
+    fn paint(&mut self) {
+        #[cfg(windows)]
+        {
+            let scale = self.window.scale_factor();
+            let size = self.window.inner_size();
+            let hwnd = self.window.hwnd() as HWND;
+            let hdc = unsafe { GetDC(hwnd) };
+            self.painter.paint(hdc, &self.layout, self.scroll, scale, size.width as i32, size.height as i32);
+            unsafe {
+                ValidateRect(hwnd, std::ptr::null());
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+    }
+
+    fn scroll_by(&mut self, css_delta: f64) {
+        let max_scroll = (self.layout.height - self.height_css).max(0.0);
+        self.scroll = (self.scroll + css_delta).clamp(0.0, max_scroll);
+        self.window.request_redraw();
+    }
+
+    fn click_at(&mut self, phys_x: f64, phys_y: f64, proxy: &EventLoopProxy<UserEvent>) {
+        let scale = self.window.scale_factor();
+        let x = phys_x / scale;
+        let y = phys_y / scale + self.scroll;
+        let hit = self
+            .layout
+            .links
+            .iter()
+            .find(|l| x >= l.x && x <= l.x + l.w && y >= l.y && y <= l.y + l.h)
+            .map(|l| l.href.clone());
+        if let Some(href) = hit {
+            self.load(Some(href), proxy);
+        }
+    }
+}
+
+fn fetch_page(url: &str) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 SwivlyEngine/0.1")
+        .redirects(5)
+        .build();
+    match agent.get(url).call() {
+        Ok(resp) => resp.into_string().map_err(|e| format!("{e}")),
+        Err(err) => Err(format!("{err}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1188,7 @@ fn main() -> wry::Result<()> {
         settings,
         bookmarks: load_bookmarks(),
         extensions: scan_extensions(),
+        engine: None,
         proxy,
         quit: false,
         last_maximized: false,
@@ -989,23 +1205,81 @@ fn main() -> wry::Result<()> {
         }
     }
 
-    event_loop.run(move |event, _, control_flow| {
+    // "swivly --engine" opens the own-engine window at start. An optional
+    // http or https URL after it loads that page instead of the demo.
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--engine") {
+        let url = args.get(pos + 1).cloned().filter(|u| is_web_url(u));
+        app.open_engine(&event_loop, url);
+    }
+
+    event_loop.run(move |event, event_loop, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                app.save_session();
-                *control_flow = ControlFlow::Exit;
+            Event::UserEvent(UserEvent::OpenEngine { url }) => {
+                app.open_engine(&event_loop, url);
             }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
-                app.layout();
-                let maximized = app.window.is_maximized();
-                if maximized != app.last_maximized {
-                    app.last_maximized = maximized;
-                    app.broadcast();
+            Event::RedrawRequested(window_id) => {
+                if let Some(eng) = app.engine.as_mut() {
+                    if eng.window.id() == window_id {
+                        eng.paint();
+                    }
                 }
             }
-            Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
-                app.layout();
+            Event::WindowEvent { window_id, event, .. } => {
+                let is_engine = app.engine.as_ref().map(|e| e.window.id() == window_id).unwrap_or(false);
+                if is_engine {
+                    match event {
+                        WindowEvent::CloseRequested => app.engine = None,
+                        WindowEvent::Resized(_) => {
+                            if let Some(eng) = app.engine.as_mut() {
+                                eng.relayout();
+                                eng.window.request_redraw();
+                            }
+                        }
+                        WindowEvent::MouseWheel { delta, .. } => {
+                            let dy = match delta {
+                                tao::event::MouseScrollDelta::LineDelta(_, y) => -(y as f64) * 60.0,
+                                tao::event::MouseScrollDelta::PixelDelta(p) => -p.y,
+                                _ => 0.0,
+                            };
+                            if let Some(eng) = app.engine.as_mut() {
+                                eng.scroll_by(dy);
+                            }
+                        }
+                        WindowEvent::CursorMoved { position, .. } => {
+                            if let Some(eng) = app.engine.as_mut() {
+                                eng.cursor = (position.x, position.y);
+                            }
+                        }
+                        WindowEvent::MouseInput { state: tao::event::ElementState::Pressed, button: tao::event::MouseButton::Left, .. } => {
+                            if let Some(eng) = app.engine.as_mut() {
+                                let (cx, cy) = eng.cursor;
+                                eng.click_at(cx, cy, &app.proxy);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match event {
+                        WindowEvent::CloseRequested => {
+                            app.save_session();
+                            *control_flow = ControlFlow::Exit;
+                        }
+                        WindowEvent::Resized(_) => {
+                            app.layout();
+                            let maximized = app.window.is_maximized();
+                            if maximized != app.last_maximized {
+                                app.last_maximized = maximized;
+                                app.broadcast();
+                            }
+                        }
+                        WindowEvent::ScaleFactorChanged { .. } => {
+                            app.layout();
+                        }
+                        _ => {}
+                    }
+                }
             }
             Event::UserEvent(event) => {
                 app.handle_user_event(event);

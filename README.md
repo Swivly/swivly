@@ -66,6 +66,37 @@ each page forwards the keyboard shortcuts.
 | `homepage` | `newtab` | `newtab` or a URL |
 | `restoreSession` | `true` | Reopen tabs on start |
 
+## Own engine (preview)
+
+Swivly has a small page renderer of its own in `src/engine.rs`. It does not
+use WebView2 or any other webview. It has its own:
+
+- HTML parser (tags, attributes, text, comments, common entities, simple
+  auto-closing for p and li)
+- CSS parser (class, id, tag, and descendant selectors; `<style>` and inline
+  styles; color, background, font size and weight, italic, underline,
+  text-align, margin, padding, border, display)
+- layout (block flow, inline words with line wrap, lists, alignment)
+- painter (draws the layout on a plain window; system text functions draw
+  the letters)
+
+Open it in Settings -> Own engine (preview):
+
+- **Open demo page** loads a built-in test page (`assets/engine/demo.html`).
+- **Open this tab in the engine** loads the URL of the current tab.
+
+You can also start the engine from a terminal: `swivly --engine` opens the
+demo page, and `swivly --engine https://example.com` opens that URL.
+
+In the engine window, click links to move to another page and use the mouse
+wheel to scroll. Pages are fetched over HTTP and HTTPS. Network access uses
+the `ureq` library (not a webview).
+
+What it does NOT do yet: JavaScript, images, tables, forms, `position`,
+flexbox, grid, float, media queries, cookies, and tabs. It is a starting
+point and will grow one part at a time. The normal Swivly tabs still use
+WebView2 and work as before.
+
 ## Extensions
 
 Extensions are plain folders in `%APPDATA%\Swivly\extensions\`. Each folder
