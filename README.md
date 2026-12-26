@@ -64,9 +64,16 @@ each page forwards the keyboard shortcuts.
 | `homepage` | `newtab` | `newtab` or a URL |
 | `restoreSession` | `true` | Reopen tabs on start |
 
+## Window frame
+
+The window has no system title bar. The tab strip is the top bar: drag it
+to move the window, double-click it to maximize, and use the minimize,
+maximize, and close buttons on the right. Drag any window edge or corner to
+resize. Windows 11 Snap Layouts do not show on hover over the maximize
+button yet.
+
 ## Not done yet
 
-- The window uses the normal Windows title bar. Tabs are not drawn in it.
 - No error page. When a page fails, WebView2 shows its own error screen.
 - No history, downloads, tab context menu, or stop button yet.
 - Tabs use the site's `favicon.ico`; sites that serve another icon fall back

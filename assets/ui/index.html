@@ -48,7 +48,7 @@ body {
 /* ---------------------------------------------------------------- */
 #chrome { position: fixed; inset: 0 0 auto 0; height: 122px; display: flex; flex-direction: column; }
 
-#tabstrip { height: 38px; display: flex; align-items: flex-end; gap: 2px; padding: 0 8px; background: var(--bg); }
+#tabstrip { height: 38px; display: flex; align-items: flex-end; gap: 2px; padding: 0 0 0 8px; background: var(--bg); }
 #tabs { display: flex; align-items: flex-end; gap: 2px; flex: 0 1 auto; min-width: 0; height: 38px; overflow: hidden; }
 .tab {
   flex: 0 1 210px; min-width: 88px; height: 34px; display: flex; align-items: center; gap: 7px;
@@ -67,7 +67,23 @@ body {
 .tab:hover .tab-close, .tab.active .tab-close { opacity: 1; }
 .tab-close:hover { background: var(--hover); color: var(--text); }
 #new-tab { width: 28px; height: 30px; margin-bottom: 2px; flex: none; }
-.drag-space { flex: 1 1 auto; height: 34px; }
+.drag-space { flex: 1 1 auto; height: 38px; }
+.win-controls { display: flex; height: 38px; flex: none; }
+.win-btn { width: 46px; height: 38px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; color: var(--text); opacity: 0.8; cursor: default; transition: background 0.12s, opacity 0.12s; }
+.win-btn:hover { background: var(--hover); opacity: 1; }
+.win-btn.close:hover { background: #c42b1c; color: #ffffff; }
+.win-btn svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.1; }
+
+/* Invisible grips for resizing the frameless window */
+.resize-handle { position: fixed; z-index: 100; }
+.rh-n { top: 0; left: 8px; right: 150px; height: 4px; cursor: n-resize; }
+.rh-s { bottom: 0; left: 8px; right: 8px; height: 4px; cursor: s-resize; }
+.rh-e { top: 42px; bottom: 8px; right: 0; width: 4px; cursor: e-resize; }
+.rh-w { top: 8px; bottom: 8px; left: 0; width: 4px; cursor: w-resize; }
+.rh-nw { top: 0; left: 0; width: 12px; height: 12px; cursor: nw-resize; }
+.rh-sw { bottom: 0; left: 0; width: 12px; height: 12px; cursor: sw-resize; }
+.rh-se { bottom: 0; right: 0; width: 12px; height: 12px; cursor: se-resize; }
+body.maximized .resize-handle { display: none; }
 
 #toolbar { height: 50px; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--chrome); }
 .icon-btn { width: 34px; height: 34px; flex: none; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: default; transition: background 0.12s, color 0.12s; }
@@ -178,7 +194,12 @@ body {
   <div id="tabstrip">
     <div id="tabs" role="tablist"></div>
     <button id="new-tab" class="icon-btn" title="New tab (Ctrl+T)" aria-label="New tab"><svg class="icon"><use href="#i-plus"/></svg></button>
-    <div class="drag-space"></div>
+    <div id="drag-space" class="drag-space"></div>
+    <div class="win-controls">
+      <button id="win-min" class="win-btn" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 10 10"><path d="M0 5h10"/></svg></button>
+      <button id="win-max" class="win-btn" title="Maximize" aria-label="Maximize"><svg viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9"/></svg></button>
+      <button id="win-close" class="win-btn close" title="Close" aria-label="Close"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg></button>
+    </div>
   </div>
   <div id="toolbar">
     <button id="back" class="icon-btn" title="Back" aria-label="Back" disabled><svg class="icon"><use href="#i-back"/></svg></button>
@@ -287,12 +308,21 @@ body {
   </section>
 </main>
 
+<div class="resize-handle rh-n" data-dir="n"></div>
+<div class="resize-handle rh-s" data-dir="s"></div>
+<div class="resize-handle rh-e" data-dir="e"></div>
+<div class="resize-handle rh-w" data-dir="w"></div>
+<div class="resize-handle rh-nw" data-dir="nw"></div>
+<div class="resize-handle rh-sw" data-dir="sw"></div>
+<div class="resize-handle rh-se" data-dir="se"></div>
+
 <script>
 'use strict';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
   tabs: $('tabs'), newTab: $('new-tab'), back: $('back'), forward: $('forward'), reload: $('reload'), home: $('home'),
+  dragSpace: $('drag-space'), winMin: $('win-min'), winMax: $('win-max'), winClose: $('win-close'),
   addressForm: $('address-form'), address: $('address'), siteIcon: $('site-icon'), star: $('star'), settingsBtn: $('settings-btn'),
   favChips: $('fav-chips'), progress: $('progress'),
   newtab: $('newtab'), newtabForm: $('newtab-form'), newtabInput: $('newtab-input'), newtabVersion: $('newtab-version'),
@@ -437,6 +467,16 @@ function renderToolbar() {
   document.title = tab && tab.url ? tab.title + ' - Swivly' : 'Swivly';
 }
 
+function renderWindow() {
+  const maximized = !!state.maximized;
+  document.body.classList.toggle('maximized', maximized);
+  ui.winMax.title = maximized ? 'Restore' : 'Maximize';
+  ui.winMax.setAttribute('aria-label', maximized ? 'Restore' : 'Maximize');
+  ui.winMax.innerHTML = maximized
+    ? '<svg viewBox="0 0 10 10"><path d="M2.5 2.5V0.5h7v7h-2"/><rect x="0.5" y="2.5" width="7" height="7"/></svg>'
+    : '<svg viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9"/></svg>';
+}
+
 function renderFavbar() {
   ui.favChips.textContent = '';
   if (!state.bookmarks.length) {
@@ -571,6 +611,7 @@ function render() {
   applyTheme();
   renderTabs();
   renderToolbar();
+  renderWindow();
   renderFavbar();
   renderPages();
   renderTiles();
@@ -579,6 +620,23 @@ function render() {
 }
 
 ui.newTab.addEventListener('click', () => send({ cmd: 'newTab' }));
+ui.winMin.addEventListener('click', () => send({ cmd: 'minimizeWindow' }));
+ui.winMax.addEventListener('click', () => send({ cmd: 'toggleMaximize' }));
+ui.winClose.addEventListener('click', () => send({ cmd: 'closeWindow' }));
+ui.dragSpace.addEventListener('mousedown', (event) => {
+  if (event.button !== 0) return;
+  if (document.body.classList.contains('maximized')) return;
+  send({ cmd: 'dragWindow' });
+});
+ui.dragSpace.addEventListener('dblclick', () => send({ cmd: 'toggleMaximize' }));
+for (const handle of document.querySelectorAll('.resize-handle')) {
+  handle.addEventListener('mousedown', (event) => {
+    if (event.button !== 0) return;
+    if (document.body.classList.contains('maximized')) return;
+    event.preventDefault();
+    send({ cmd: 'resizeWindow', dir: handle.dataset.dir });
+  });
+}
 ui.back.addEventListener('click', () => send({ cmd: 'back' }));
 ui.forward.addEventListener('click', () => send({ cmd: 'forward' }));
 ui.reload.addEventListener('click', () => send({ cmd: 'reload' }));

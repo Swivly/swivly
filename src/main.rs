@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
+use tao::window::{ResizeDirection, Window, WindowBuilder};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
@@ -192,6 +192,11 @@ enum Command {
     SettingsOpen { open: bool },
     SetSettings { settings: Value },
     OpenRepo,
+    DragWindow,
+    ResizeWindow { dir: String },
+    MinimizeWindow,
+    ToggleMaximize,
+    CloseWindow,
 }
 
 enum UserEvent {
@@ -224,6 +229,8 @@ struct App {
     settings: Settings,
     bookmarks: Vec<Bookmark>,
     proxy: EventLoopProxy<UserEvent>,
+    quit: bool,
+    last_maximized: bool,
 }
 
 impl App {
@@ -319,6 +326,7 @@ impl App {
             "settingsOpen": self.settings_open,
             "settings": self.settings,
             "bookmarks": self.bookmarks,
+            "maximized": self.window.is_maximized(),
             "version": APP_VERSION,
         })
     }
@@ -622,6 +630,34 @@ impl App {
             Command::SettingsOpen { open } => self.set_settings_open(open),
             Command::SetSettings { settings } => self.set_settings(settings),
             Command::OpenRepo => self.create_tab(Some(REPO_URL.to_string()), true),
+            Command::DragWindow => {
+                if !self.window.is_maximized() {
+                    let _ = self.window.drag_window();
+                }
+            }
+            Command::ResizeWindow { dir } => {
+                let direction = match dir.as_str() {
+                    "n" => ResizeDirection::North,
+                    "s" => ResizeDirection::South,
+                    "e" => ResizeDirection::East,
+                    "w" => ResizeDirection::West,
+                    "ne" => ResizeDirection::NorthEast,
+                    "nw" => ResizeDirection::NorthWest,
+                    "se" => ResizeDirection::SouthEast,
+                    "sw" => ResizeDirection::SouthWest,
+                    _ => return,
+                };
+                let _ = self.window.drag_resize_window(direction);
+            }
+            Command::MinimizeWindow => self.window.set_minimized(true),
+            Command::ToggleMaximize => {
+                let next = !self.window.is_maximized();
+                self.window.set_maximized(next);
+                self.last_maximized = next;
+                self.layout();
+                self.broadcast();
+            }
+            Command::CloseWindow => self.quit = true,
         }
     }
 
@@ -700,6 +736,7 @@ fn main() -> wry::Result<()> {
 
     let window = WindowBuilder::new()
         .with_title(APP_NAME)
+        .with_decorations(false)
         .with_inner_size(LogicalSize::new(1280.0, 840.0))
         .with_min_inner_size(LogicalSize::new(680.0, 460.0))
         .build(&event_loop)
@@ -737,6 +774,8 @@ fn main() -> wry::Result<()> {
         settings,
         bookmarks: load_bookmarks(),
         proxy,
+        quit: false,
+        last_maximized: false,
     };
 
     if restore.is_empty() {
@@ -757,11 +796,24 @@ fn main() -> wry::Result<()> {
                 app.save_session();
                 *control_flow = ControlFlow::Exit;
             }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. }
-            | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                app.layout();
+                let maximized = app.window.is_maximized();
+                if maximized != app.last_maximized {
+                    app.last_maximized = maximized;
+                    app.broadcast();
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
                 app.layout();
             }
-            Event::UserEvent(event) => app.handle_user_event(event),
+            Event::UserEvent(event) => {
+                app.handle_user_event(event);
+                if app.quit {
+                    app.save_session();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
             _ => {}
         }
     });
