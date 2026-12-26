@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Swivly</title>
+<style>
+:root { --accent: #4a9eff; --radius: 8px; }
+
+body[data-theme='graphite'] {
+  --bg: #202020; --chrome: #2b2b2b; --surface: #2b2b2b; --surface-2: #383838; --input: #1c1c1c;
+  --text: #f3f3f3; --muted: #a9a9a9; --border: #444444; --hover: rgba(255,255,255,0.08);
+}
+body[data-theme='paper'] {
+  --bg: #e8e8e8; --chrome: #f7f7f7; --surface: #ffffff; --surface-2: #efefef; --input: #ffffff;
+  --text: #1f1f1f; --muted: #666666; --border: #d4d4d4; --hover: rgba(0,0,0,0.06);
+}
+body[data-theme='forest'] {
+  --bg: #121a15; --chrome: #18231c; --surface: #18231c; --surface-2: #223127; --input: #0f1512;
+  --text: #e3ecdf; --muted: #93a99a; --border: #2f3f35; --hover: rgba(255,255,255,0.07);
+}
+body[data-theme='custom'] {
+  --bg: var(--custom-bg); --surface: var(--custom-surface);
+  --chrome: color-mix(in srgb, var(--custom-bg) 80%, var(--custom-surface));
+  --surface-2: color-mix(in srgb, var(--custom-surface) 84%, white);
+  --input: color-mix(in srgb, var(--custom-bg) 92%, black);
+  --text: var(--custom-text);
+  --muted: color-mix(in srgb, var(--custom-text) 58%, transparent);
+  --border: color-mix(in srgb, var(--custom-text) 16%, transparent);
+  --hover: color-mix(in srgb, var(--custom-text) 10%, transparent);
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  overflow: hidden; background: var(--bg); color: var(--text);
+  font: 13.5px 'Segoe UI', system-ui, -apple-system, Arial, sans-serif;
+  user-select: none;
+}
+.hidden { display: none !important; }
+.icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.muted { color: var(--muted); }
+.mono { font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
+.small { font-size: 12.5px; }
+.sprite { display: none; }
+
+/* ---------------------------------------------------------------- */
+/* Chrome: 122px tall in total, matching CHROME_HEIGHT in main.rs   */
+/* ---------------------------------------------------------------- */
+#chrome { position: fixed; inset: 0 0 auto 0; height: 122px; display: flex; flex-direction: column; }
+
+#tabstrip { height: 38px; display: flex; align-items: flex-end; gap: 2px; padding: 0 8px; background: var(--bg); }
+#tabs { display: flex; align-items: flex-end; gap: 2px; flex: 0 1 auto; min-width: 0; height: 38px; overflow: hidden; }
+.tab {
+  flex: 0 1 210px; min-width: 88px; height: 34px; display: flex; align-items: center; gap: 7px;
+  padding: 0 6px 0 10px; color: var(--muted); cursor: default; overflow: hidden;
+  border-radius: 8px 8px 0 0; transition: background 0.12s, color 0.12s;
+}
+.tab:hover { background: var(--hover); color: var(--text); }
+.tab.active { background: var(--chrome); color: var(--text); }
+.fav-icon { position: relative; width: 16px; height: 16px; flex: none; display: grid; place-items: center; }
+.fav-icon .letter { font-size: 11px; font-weight: 700; color: var(--muted); line-height: 1; }
+.fav-icon img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 4px; }
+.tab.loading .tab-icon { opacity: 0.45; }
+.tab-title { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab-close { flex: none; width: 19px; height: 19px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); opacity: 0; cursor: default; }
+.tab-close .icon { width: 12px; height: 12px; }
+.tab:hover .tab-close, .tab.active .tab-close { opacity: 1; }
+.tab-close:hover { background: var(--hover); color: var(--text); }
+#new-tab { width: 28px; height: 30px; margin-bottom: 2px; flex: none; }
+.drag-space { flex: 1 1 auto; height: 34px; }
+
+#toolbar { height: 50px; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--chrome); }
+.icon-btn { width: 34px; height: 34px; flex: none; display: grid; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: default; transition: background 0.12s, color 0.12s; }
+.icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.icon-btn:disabled { opacity: 0.3; }
+.icon-btn.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+
+#address-form { flex: 1 1 auto; min-width: 0; height: 36px; display: flex; align-items: center; gap: 8px; margin: 0 6px; padding: 0 4px 0 14px; background: var(--input); border: 1px solid transparent; border-radius: 999px; transition: background 0.12s, border-color 0.12s; }
+#address-form:focus-within { background: var(--surface-2); border-color: var(--accent); }
+#site-icon { width: 16px; height: 16px; flex: none; display: grid; place-items: center; color: var(--muted); }
+#site-icon .icon { width: 14px; height: 14px; }
+#address { flex: 1 1 auto; min-width: 0; height: 100%; border: 0; outline: none; background: transparent; color: var(--text); font: inherit; user-select: text; }
+#address::placeholder, #newtab-input::placeholder { color: var(--muted); }
+#star { width: 30px; height: 30px; }
+#star .icon { width: 16px; height: 16px; }
+#star.on .icon { fill: currentColor; stroke: currentColor; }
+
+#favbar { height: 34px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--chrome); border-top: 1px solid var(--border); overflow: hidden; }
+#fav-chips { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; }
+.fav-chip { display: flex; align-items: center; gap: 7px; height: 26px; max-width: 190px; padding: 0 5px 0 8px; border: 0; border-radius: 5px; background: transparent; color: var(--text); font: inherit; font-size: 12.5px; cursor: default; }
+.fav-chip:hover { background: var(--hover); }
+.chip-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip-x { width: 18px; height: 18px; flex: none; display: grid; place-items: center; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); opacity: 0; cursor: default; }
+.chip-x .icon { width: 11px; height: 11px; }
+.fav-chip:hover .chip-x { opacity: 1; }
+.chip-x:hover { background: var(--hover); color: var(--text); }
+.fav-empty { color: var(--muted); font-size: 12px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Loading line under the chrome */
+#progress { position: fixed; top: 122px; left: 0; right: 0; height: 2px; overflow: hidden; z-index: 9; }
+#progress span { display: block; height: 100%; width: 38%; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: slide 1.1s linear infinite; }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(365%); } }
+
+/* Page area under the chrome */
+#view-area { position: fixed; top: 122px; left: 0; right: 0; bottom: 0; overflow: hidden; background: var(--bg); }
+.page { position: absolute; inset: 0; }
+
+/* New tab page */
+#newtab { display: flex; flex-direction: column; align-items: center; justify-content: center; background: var(--bg); }
+.newtab-inner { display: flex; flex-direction: column; align-items: center; width: 100%; padding: 0 24px; }
+.greeting { margin: 0 0 22px; font-size: 26px; font-weight: 600; letter-spacing: -0.3px; }
+#newtab-form { width: min(560px, 100%); height: 46px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; transition: border-color 0.12s; }
+#newtab-form:focus-within { border-color: var(--accent); }
+#newtab-form .icon { color: var(--muted); }
+#newtab-input { flex: 1 1 auto; min-width: 0; height: 100%; border: 0; outline: none; background: transparent; color: var(--text); font: inherit; font-size: 14.5px; user-select: text; }
+.primary { height: 32px; padding: 0 16px; border: 0; border-radius: 999px; background: var(--accent); color: #fff; font: inherit; font-size: 13px; font-weight: 600; cursor: default; transition: filter 0.12s; }
+.primary:hover { filter: brightness(1.1); }
+.ghost { height: 30px; padding: 0 12px; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--text); font: inherit; font-size: 12.5px; cursor: default; }
+.ghost:hover { background: var(--hover); }
+
+.tiles { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: min(560px, 100%); margin-top: 28px; }
+.tile { width: 104px; padding: 12px 8px 10px; display: flex; flex-direction: column; align-items: center; gap: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font: inherit; cursor: default; transition: border-color 0.12s, background 0.12s, transform 0.12s; }
+.tile:hover { border-color: var(--accent); background: var(--surface-2); transform: translateY(-1px); }
+.tile .fav-icon { width: 28px; height: 28px; }
+.tile .fav-icon .letter { font-size: 15px; }
+.tile-title { width: 100%; font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tiles-empty { margin: 26px 0 0; color: var(--muted); font-size: 12.5px; }
+.foot { position: absolute; bottom: 12px; margin: 0; color: var(--muted); font-size: 12px; }
+
+/* Settings page */
+#settings { padding: 24px 16px; overflow-y: auto; background: var(--bg); }
+#settings::-webkit-scrollbar { width: 10px; }
+#settings::-webkit-scrollbar-thumb { background: var(--surface-2); border-radius: 5px; }
+.settings-card { width: min(680px, 100%); margin: 0 auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.settings-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--border); }
+.settings-head h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.settings-body { padding: 2px 20px 16px; user-select: text; }
+.settings-body h3 { margin: 20px 0 4px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; }
+.field { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.field:last-child { border-bottom: 0; }
+.field label { font-size: 13.5px; }
+.field select, .field input[type='text'] { width: 220px; height: 32px; padding: 0 9px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; font: inherit; font-size: 13px; outline: none; }
+.field select:focus, .field input[type='text']:focus { border-color: var(--accent); }
+.field input[type='color'] { width: 42px; height: 28px; padding: 2px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px; cursor: default; }
+.field input[type='checkbox'] { width: 16px; height: 16px; accent-color: var(--accent); }
+.field input[type='range'] { width: 140px; accent-color: var(--accent); }
+.control-row { width: 220px; display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.custom-colors { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 10px; padding: 10px 12px; background: var(--surface-2); border-radius: 6px; }
+.custom-colors .field { flex-direction: column; align-items: flex-start; gap: 5px; min-height: 0; padding: 0; border-bottom: 0; }
+.custom-colors .field label { font-size: 12.5px; color: var(--muted); }
+.fav-list { border-bottom: 1px solid var(--border); }
+.fav-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.fav-row:last-child { border-bottom: 0; }
+.fav-info { flex: 1 1 auto; min-width: 0; }
+.fav-name { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fav-url { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fav-none { margin: 8px 0; color: var(--muted); font-size: 12.5px; }
+.settings-foot { display: flex; justify-content: flex-end; padding: 12px 20px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body data-theme="graphite">
+
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+  <symbol id="i-forward" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.1 5.9-.8z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+</svg>
+
+<header id="chrome">
+  <div id="tabstrip">
+    <div id="tabs" role="tablist"></div>
+    <button id="new-tab" class="icon-btn" title="New tab (Ctrl+T)" aria-label="New tab"><svg class="icon"><use href="#i-plus"/></svg></button>
+    <div class="drag-space"></div>
+  </div>
+  <div id="toolbar">
+    <button id="back" class="icon-btn" title="Back" aria-label="Back" disabled><svg class="icon"><use href="#i-back"/></svg></button>
+    <button id="forward" class="icon-btn" title="Forward" aria-label="Forward" disabled><svg class="icon"><use href="#i-forward"/></svg></button>
+    <button id="reload" class="icon-btn" title="Reload (Ctrl+R)" aria-label="Reload"><svg class="icon"><use href="#i-reload"/></svg></button>
+    <button id="home" class="icon-btn" title="Home" aria-label="Home"><svg class="icon"><use href="#i-home"/></svg></button>
+    <form id="address-form" autocomplete="off">
+      <span id="site-icon" class="site-icon-empty"></span>
+      <input id="address" type="text" spellcheck="false" placeholder="Search or type a URL" aria-label="Address bar">
+      <button type="button" id="star" class="icon-btn" title="Add to favorites (Ctrl+D)" aria-label="Add to favorites" disabled><svg class="icon"><use href="#i-star"/></svg></button>
+    </form>
+    <button id="settings-btn" class="icon-btn" title="Settings (Ctrl+,)" aria-label="Settings"><svg class="icon"><use href="#i-settings"/></svg></button>
+  </div>
+  <div id="favbar">
+    <div id="fav-chips"></div>
+  </div>
+</header>
+
+<div id="progress" class="hidden"><span></span></div>
+
+<main id="view-area">
+  <section id="newtab" class="page hidden">
+    <div class="newtab-inner">
+      <p id="greeting" class="greeting">Hello</p>
+      <form id="newtab-form" autocomplete="off">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <input id="newtab-input" type="text" spellcheck="false" placeholder="Search or type a URL" aria-label="Search or type a URL">
+        <button type="submit" class="primary">Search</button>
+      </form>
+      <div id="tiles" class="tiles"></div>
+      <p id="tiles-empty" class="tiles-empty">Add favorites with the star in the address bar (Ctrl+D). They show up here.</p>
+    </div>
+    <p class="foot">Swivly <span id="newtab-version">0.1.0</span> &middot; MIT</p>
+  </section>
+
+  <section id="settings" class="page hidden">
+    <div class="settings-card">
+      <div class="settings-head">
+        <h2>Settings</h2>
+        <button id="settings-close" class="icon-btn" title="Close" aria-label="Close settings"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="settings-body">
+        <h3>Appearance</h3>
+        <div class="field">
+          <label for="set-theme">Theme</label>
+          <select id="set-theme">
+            <option value="graphite">Dark</option>
+            <option value="paper">Light</option>
+            <option value="forest">Forest</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="set-accent">Accent color</label>
+          <div class="control-row">
+            <input id="set-accent" type="color">
+            <span id="accent-value" class="mono muted"></span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="set-radius">Corner radius</label>
+          <div class="control-row">
+            <input id="set-radius" type="range" min="0" max="20" step="1">
+            <span id="radius-value" class="mono muted"></span>
+          </div>
+        </div>
+        <div id="custom-colors" class="custom-colors hidden">
+          <div class="field"><label for="set-bg">Background</label><input id="set-bg" type="color"></div>
+          <div class="field"><label for="set-surface">Panel</label><input id="set-surface" type="color"></div>
+          <div class="field"><label for="set-text">Text</label><input id="set-text" type="color"></div>
+        </div>
+
+        <h3>Browsing</h3>
+        <div class="field">
+          <label for="set-search">Search engine</label>
+          <select id="set-search">
+            <option value="bing">Bing</option>
+            <option value="duckduckgo">DuckDuckGo</option>
+            <option value="google">Google</option>
+            <option value="brave">Brave Search</option>
+            <option value="startpage">Startpage</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="set-homepage">Home page</label>
+          <input id="set-homepage" type="text" placeholder="newtab or https://example.com" spellcheck="false">
+        </div>
+
+        <h3>Startup</h3>
+        <div class="field">
+          <label for="set-restore">Restore tabs on start</label>
+          <input id="set-restore" type="checkbox">
+        </div>
+
+        <h3>Favorites</h3>
+        <div id="fav-list" class="fav-list"></div>
+
+        <h3>About</h3>
+        <p class="muted small" style="margin:6px 0">Swivly <span id="version">0.1.0</span> &middot; MIT license &middot; github.com/Swivly/swivly</p>
+        <button id="repo-open" class="ghost">Open the repository</button>
+      </div>
+      <div class="settings-foot">
+        <button id="settings-done" class="primary">Done</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const ui = {
+  tabs: $('tabs'), newTab: $('new-tab'), back: $('back'), forward: $('forward'), reload: $('reload'), home: $('home'),
+  addressForm: $('address-form'), address: $('address'), siteIcon: $('site-icon'), star: $('star'), settingsBtn: $('settings-btn'),
+  favChips: $('fav-chips'), progress: $('progress'),
+  newtab: $('newtab'), newtabForm: $('newtab-form'), newtabInput: $('newtab-input'), newtabVersion: $('newtab-version'),
+  greeting: $('greeting'), tiles: $('tiles'), tilesEmpty: $('tiles-empty'),
+  settings: $('settings'), settingsClose: $('settings-close'), settingsDone: $('settings-done'), repoOpen: $('repo-open'),
+  theme: $('set-theme'), accent: $('set-accent'), accentValue: $('accent-value'), radius: $('set-radius'), radiusValue: $('radius-value'),
+  customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
+  search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
+};
+
+let state = null;
+let addressFocused = false;
+let shownTabId = null;
+
+function send(message) {
+  window.ipc.postMessage(JSON.stringify(message));
+}
+
+function activeTab() {
+  if (!state) return null;
+  return state.tabs.find((tab) => tab.id === state.activeId) || null;
+}
+
+window.__swivlyState = (next) => {
+  state = next;
+  render();
+};
+
+window.__swivlyFocusAddress = () => {
+  ui.address.focus();
+  ui.address.select();
+};
+
+function applyTheme() {
+  const s = state.settings;
+  const root = document.documentElement.style;
+  document.body.dataset.theme = s.theme;
+  root.setProperty('--accent', s.accent);
+  root.setProperty('--radius', Number(s.radius) + 'px');
+  root.setProperty('--custom-bg', s.customBg);
+  root.setProperty('--custom-surface', s.customSurface);
+  root.setProperty('--custom-text', s.customText);
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+function faviconSrc(url) {
+  try {
+    return new URL(url).origin + '/favicon.ico';
+  } catch {
+    return '';
+  }
+}
+
+function makeFavicon(url, cls, fallback) {
+  const wrap = document.createElement('span');
+  wrap.className = 'fav-icon ' + (cls || '');
+  const letter = document.createElement('span');
+  letter.className = 'letter';
+  letter.textContent = (hostOf(url)[0] || fallback || '?').toUpperCase();
+  wrap.appendChild(letter);
+  const src = faviconSrc(url);
+  if (src) {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.src = src;
+    img.addEventListener('error', () => img.remove());
+    wrap.appendChild(img);
+  }
+  return wrap;
+}
+
+function updateGreeting() {
+  const hour = new Date().getHours();
+  ui.greeting.textContent = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+function renderTabs() {
+  ui.tabs.textContent = '';
+  for (const tab of state.tabs) {
+    const node = document.createElement('div');
+    node.className = 'tab' + (tab.id === state.activeId ? ' active' : '') + (tab.loading ? ' loading' : '');
+    node.title = tab.title;
+    node.setAttribute('role', 'tab');
+
+    const icon = makeFavicon(tab.url, 'tab-icon', 'S');
+    const title = document.createElement('span');
+    title.className = 'tab-title';
+    title.textContent = tab.title || 'New Tab';
+
+    const close = document.createElement('button');
+    close.className = 'tab-close';
+    close.title = 'Close tab (Ctrl+W)';
+    close.setAttribute('aria-label', 'Close tab');
+    close.innerHTML = '<svg class="icon"><use href="#i-close"/></svg>';
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      send({ cmd: 'closeTab', id: tab.id });
+    });
+
+    node.append(icon, title, close);
+    node.addEventListener('click', () => send({ cmd: 'activateTab', id: tab.id }));
+    node.addEventListener('auxclick', (event) => {
+      if (event.button === 1) {
+        event.preventDefault();
+        send({ cmd: 'closeTab', id: tab.id });
+      }
+    });
+    ui.tabs.appendChild(node);
+  }
+}
+
+function renderToolbar() {
+  const tab = activeTab();
+  ui.back.disabled = !(tab && tab.canGoBack);
+  ui.forward.disabled = !(tab && tab.canGoForward);
+  ui.settingsBtn.classList.toggle('active', state.settingsOpen);
+  ui.progress.classList.toggle('hidden', !(tab && tab.loading));
+  if (!addressFocused) ui.address.value = tab && tab.url ? tab.url : '';
+
+  ui.siteIcon.textContent = '';
+  if (tab && tab.url) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'icon');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', /^https:/i.test(tab.url) ? '#i-lock' : '#i-globe');
+    svg.appendChild(use);
+    ui.siteIcon.appendChild(svg);
+  }
+
+  const canSave = !!(tab && /^https?:/i.test(tab.url || ''));
+  const saved = canSave && state.bookmarks.some((b) => b.url === tab.url);
+  ui.star.disabled = !canSave;
+  ui.star.classList.toggle('on', saved);
+  ui.star.title = saved ? 'Remove from favorites (Ctrl+D)' : 'Add to favorites (Ctrl+D)';
+  document.title = tab && tab.url ? tab.title + ' - Swivly' : 'Swivly';
+}
+
+function renderFavbar() {
+  ui.favChips.textContent = '';
+  if (!state.bookmarks.length) {
+    const hint = document.createElement('span');
+    hint.className = 'fav-empty';
+    hint.textContent = 'Favorite a page with the star in the address bar and it shows up here.';
+    ui.favChips.appendChild(hint);
+    return;
+  }
+  for (const mark of state.bookmarks) {
+    const chip = document.createElement('button');
+    chip.className = 'fav-chip';
+    chip.title = mark.url;
+    chip.appendChild(makeFavicon(mark.url, '', '?'));
+    const label = document.createElement('span');
+    label.className = 'chip-title';
+    label.textContent = mark.title || hostOf(mark.url);
+    chip.appendChild(label);
+    const x = document.createElement('button');
+    x.className = 'chip-x';
+    x.title = 'Remove from favorites';
+    x.setAttribute('aria-label', 'Remove from favorites');
+    x.innerHTML = '<svg class="icon"><use href="#i-close"/></svg>';
+    x.addEventListener('click', (event) => {
+      event.stopPropagation();
+      send({ cmd: 'removeBookmark', url: mark.url });
+    });
+    chip.appendChild(x);
+    chip.addEventListener('click', () => {
+      send({ cmd: 'navigate', text: mark.url });
+      send({ cmd: 'focusContent' });
+    });
+    ui.favChips.appendChild(chip);
+  }
+}
+
+function renderTiles() {
+  ui.tiles.textContent = '';
+  ui.tilesEmpty.classList.toggle('hidden', state.bookmarks.length > 0);
+  for (const mark of state.bookmarks) {
+    const tile = document.createElement('button');
+    tile.className = 'tile';
+    tile.title = mark.url;
+    tile.appendChild(makeFavicon(mark.url, '', '?'));
+    const label = document.createElement('span');
+    label.className = 'tile-title';
+    label.textContent = mark.title || hostOf(mark.url);
+    tile.appendChild(label);
+    tile.addEventListener('click', () => {
+      send({ cmd: 'navigate', text: mark.url });
+      send({ cmd: 'focusContent' });
+    });
+    ui.tiles.appendChild(tile);
+  }
+}
+
+function renderFavList() {
+  ui.favList.textContent = '';
+  if (!state.bookmarks.length) {
+    const none = document.createElement('p');
+    none.className = 'fav-none';
+    none.textContent = 'No favorites yet. Star a page to keep it here.';
+    ui.favList.appendChild(none);
+    return;
+  }
+  for (const mark of state.bookmarks) {
+    const row = document.createElement('div');
+    row.className = 'fav-row';
+    row.appendChild(makeFavicon(mark.url, '', '?'));
+    const info = document.createElement('div');
+    info.className = 'fav-info';
+    const name = document.createElement('div');
+    name.className = 'fav-name';
+    name.textContent = mark.title || hostOf(mark.url);
+    const url = document.createElement('div');
+    url.className = 'fav-url';
+    url.textContent = mark.url;
+    info.append(name, url);
+    const remove = document.createElement('button');
+    remove.className = 'ghost';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => send({ cmd: 'removeBookmark', url: mark.url }));
+    row.append(info, remove);
+    ui.favList.appendChild(row);
+  }
+}
+
+function renderPages() {
+  const tab = activeTab();
+  const showSettings = state.settingsOpen;
+  const showNewtab = !showSettings && !!tab && !tab.url;
+  ui.settings.classList.toggle('hidden', !showSettings);
+  ui.newtab.classList.toggle('hidden', !showNewtab);
+  if (showNewtab && shownTabId !== tab.id) {
+    shownTabId = tab.id;
+    setTimeout(() => {
+      if (state && !state.settingsOpen && activeTab() === tab) ui.newtabInput.focus();
+    }, 0);
+  }
+  if (!showNewtab) shownTabId = null;
+}
+
+function setValue(el, value) {
+  if (document.activeElement === el) return;
+  if (el.type === 'checkbox') {
+    el.checked = !!value;
+    return;
+  }
+  if (el.value !== String(value)) el.value = value;
+}
+
+function renderSettings() {
+  const s = state.settings;
+  setValue(ui.theme, s.theme);
+  setValue(ui.accent, s.accent);
+  ui.accentValue.textContent = s.accent;
+  setValue(ui.radius, s.radius);
+  ui.radiusValue.textContent = s.radius + 'px';
+  ui.customRow.classList.toggle('hidden', s.theme !== 'custom');
+  setValue(ui.customBg, s.customBg);
+  setValue(ui.customSurface, s.customSurface);
+  setValue(ui.customText, s.customText);
+  setValue(ui.search, s.searchEngine);
+  setValue(ui.homepage, s.homepage);
+  setValue(ui.restore, s.restoreSession);
+  ui.version.textContent = state.version;
+  ui.newtabVersion.textContent = state.version;
+}
+
+function render() {
+  if (!state) return;
+  applyTheme();
+  renderTabs();
+  renderToolbar();
+  renderFavbar();
+  renderPages();
+  renderTiles();
+  renderSettings();
+  renderFavList();
+}
+
+ui.newTab.addEventListener('click', () => send({ cmd: 'newTab' }));
+ui.back.addEventListener('click', () => send({ cmd: 'back' }));
+ui.forward.addEventListener('click', () => send({ cmd: 'forward' }));
+ui.reload.addEventListener('click', () => send({ cmd: 'reload' }));
+ui.home.addEventListener('click', () => send({ cmd: 'home' }));
+ui.star.addEventListener('click', () => send({ cmd: 'toggleBookmark' }));
+ui.settingsBtn.addEventListener('click', () => send({ cmd: 'settingsOpen', open: !state.settingsOpen }));
+ui.settingsClose.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
+ui.settingsDone.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
+ui.repoOpen.addEventListener('click', () => send({ cmd: 'openRepo' }));
+
+ui.addressForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const text = ui.address.value.trim();
+  if (!text) return;
+  ui.address.blur();
+  send({ cmd: 'navigate', text });
+  send({ cmd: 'focusContent' });
+});
+
+ui.address.addEventListener('focus', () => {
+  addressFocused = true;
+  ui.address.select();
+});
+
+ui.address.addEventListener('blur', () => {
+  addressFocused = false;
+  if (state) renderToolbar();
+});
+
+ui.newtabForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const text = ui.newtabInput.value.trim();
+  if (!text) return;
+  ui.newtabInput.value = '';
+  send({ cmd: 'navigate', text });
+  send({ cmd: 'focusContent' });
+});
+
+function bindSetting(el, key, read, event = 'change') {
+  el.addEventListener(event, () => send({ cmd: 'setSettings', settings: { [key]: read(el) } }));
+}
+
+bindSetting(ui.theme, 'theme', (el) => el.value);
+bindSetting(ui.accent, 'accent', (el) => el.value, 'input');
+bindSetting(ui.radius, 'radius', (el) => Number(el.value), 'input');
+bindSetting(ui.customBg, 'customBg', (el) => el.value, 'input');
+bindSetting(ui.customSurface, 'customSurface', (el) => el.value, 'input');
+bindSetting(ui.customText, 'customText', (el) => el.value, 'input');
+bindSetting(ui.search, 'searchEngine', (el) => el.value);
+bindSetting(ui.homepage, 'homepage', (el) => el.value.trim() || 'newtab');
+bindSetting(ui.restore, 'restoreSession', (el) => el.checked);
+
+window.addEventListener('keydown', (event) => {
+  if (!state) return;
+  const mod = event.ctrlKey || event.metaKey;
+  if (event.key === 'Escape' && state.settingsOpen) {
+    send({ cmd: 'settingsOpen', open: false });
+    return;
+  }
+  if (!mod) return;
+  const key = event.key.toLowerCase();
+  if (event.key === ',') {
+    event.preventDefault();
+    send({ cmd: 'settingsOpen', open: !state.settingsOpen });
+  } else if (key === 't') {
+    event.preventDefault();
+    send({ cmd: 'newTab' });
+  } else if (key === 'w') {
+    event.preventDefault();
+    send({ cmd: 'closeActive' });
+  } else if (key === 'l') {
+    event.preventDefault();
+    ui.address.focus();
+    ui.address.select();
+  } else if (key === 'r') {
+    event.preventDefault();
+    send({ cmd: 'reload' });
+  } else if (key === 'd') {
+    event.preventDefault();
+    send({ cmd: 'toggleBookmark' });
+  } else if (key === 'tab') {
+    event.preventDefault();
+    send({ cmd: event.shiftKey ? 'prevTab' : 'nextTab' });
+  }
+});
+
+updateGreeting();
+send({ cmd: 'ready' });
+</script>
+</body>
+</html>

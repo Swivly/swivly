@@ -1,0 +1,768 @@
+// Swivly: a small browser built on the system webview (WebView2, WKWebView, WebKitGTK).
+// The UI is one webview that fills the window. Each tab is a child webview
+// placed below the browser chrome (tab strip, toolbar, favorites bar).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+
+const APP_NAME: &str = "Swivly";
+// Tab strip (38) + toolbar (50) + favorites bar (34), in logical pixels.
+// Must match CHROME_HEIGHT in assets/ui/index.html.
+const CHROME_HEIGHT: f64 = 122.0;
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO_URL: &str = "https://github.com/Swivly/swivly";
+
+const UI_HTML: &str = include_str!("../assets/ui/index.html");
+
+// Runs in every tab page so Ctrl+T, Ctrl+W, Ctrl+L and friends work while
+// a web page has focus. The keys send a small JSON command to Rust.
+const SHORTCUT_SCRIPT: &str = r#"
+(() => {
+  if (window.__swivlyKeys) return;
+  window.__swivlyKeys = true;
+  window.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    let msg = null;
+    if (k === 't') msg = { cmd: 'newTab' };
+    else if (k === 'w') msg = { cmd: 'closeActive' };
+    else if (k === 'l') msg = { cmd: 'focusAddress' };
+    else if (k === 'r') msg = { cmd: 'reload' };
+    else if (k === 'd') msg = { cmd: 'toggleBookmark' };
+    else if (k === 'tab') msg = e.shiftKey ? { cmd: 'prevTab' } : { cmd: 'nextTab' };
+    if (msg) {
+      e.preventDefault();
+      try { window.ipc.postMessage(JSON.stringify(msg)); } catch (_) {}
+    }
+  }, true);
+})();
+"#;
+
+// ---------------------------------------------------------------------------
+// Settings and bookmarks
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Settings {
+    theme: String,
+    accent: String,
+    radius: u32,
+    custom_bg: String,
+    custom_surface: String,
+    custom_text: String,
+    search_engine: String,
+    homepage: String,
+    restore_session: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "graphite".into(),
+            accent: "#4a9eff".into(),
+            radius: 8,
+            custom_bg: "#202020".into(),
+            custom_surface: "#2b2b2b".into(),
+            custom_text: "#f3f3f3".into(),
+            search_engine: "bing".into(),
+            homepage: "newtab".into(),
+            restore_session: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Bookmark {
+    title: String,
+    url: String,
+}
+
+fn search_prefix(engine: &str) -> &'static str {
+    match engine {
+        "duckduckgo" => "https://duckduckgo.com/?q=",
+        "google" => "https://www.google.com/search?q=",
+        "brave" => "https://search.brave.com/search?q=",
+        "startpage" => "https://www.startpage.com/sp/search?query=",
+        _ => "https://www.bing.com/search?q=",
+    }
+}
+
+fn data_dir() -> PathBuf {
+    if cfg!(windows) {
+        if let Ok(appdata) = env::var("APPDATA") {
+            return PathBuf::from(appdata).join(APP_NAME);
+        }
+    }
+    if cfg!(target_os = "macos") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support").join(APP_NAME);
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("swivly");
+    }
+    PathBuf::from(env::var("HOME").unwrap_or_default()).join(".config/swivly")
+}
+
+fn load_settings() -> Settings {
+    fs::read_to_string(data_dir().join("settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(settings: &Settings) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(settings) {
+        let _ = fs::write(dir.join("settings.json"), text);
+    }
+}
+
+fn load_bookmarks() -> Vec<Bookmark> {
+    fs::read_to_string(data_dir().join("bookmarks.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_bookmarks(bookmarks: &[Bookmark]) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(bookmarks) {
+        let _ = fs::write(dir.join("bookmarks.json"), text);
+    }
+}
+
+fn load_session() -> Vec<String> {
+    fs::read_to_string(data_dir().join("session.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("urls")?.as_array().cloned())
+        .map(|urls| {
+            urls.iter()
+                .filter_map(|u| u.as_str())
+                .filter(|u| is_web_url(u))
+                .map(|u| u.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "camelCase")]
+enum Command {
+    Ready,
+    NewTab { url: Option<String> },
+    CloseTab { id: u32 },
+    CloseActive,
+    ActivateTab { id: u32 },
+    NextTab,
+    PrevTab,
+    Navigate { text: String },
+    Back,
+    Forward,
+    Reload,
+    Home,
+    FocusContent,
+    FocusAddress,
+    ToggleBookmark,
+    RemoveBookmark { url: String },
+    SettingsOpen { open: bool },
+    SetSettings { settings: Value },
+    OpenRepo,
+}
+
+enum UserEvent {
+    Command(Command),
+    TabTitle(u32, String),
+    TabUrl(u32, String),
+    TabLoad(u32, bool),
+    NewWindow(u32, String),
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+struct Tab {
+    id: u32,
+    webview: WebView,
+    url: String,
+    title: String,
+    loading: bool,
+}
+
+struct App {
+    window: Window,
+    ui: WebView,
+    tabs: Vec<Tab>,
+    next_id: u32,
+    active: Option<u32>,
+    settings_open: bool,
+    settings: Settings,
+    bookmarks: Vec<Bookmark>,
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl App {
+    fn scale(&self) -> f64 {
+        self.window.scale_factor()
+    }
+
+    fn logical_size(&self) -> (f64, f64) {
+        let size = self.window.inner_size();
+        let scale = self.scale();
+        (size.width as f64 / scale, size.height as f64 / scale)
+    }
+
+    fn page_bounds(&self) -> Rect {
+        let (width, height) = self.logical_size();
+        Rect {
+            position: LogicalPosition::new(0.0, CHROME_HEIGHT).into(),
+            size: LogicalSize::new(width, (height - CHROME_HEIGHT).max(0.0)).into(),
+        }
+    }
+
+    fn full_bounds(&self) -> Rect {
+        let (width, height) = self.logical_size();
+        Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(width, height).into(),
+        }
+    }
+
+    fn has_page(tab: &Tab) -> bool {
+        !tab.url.is_empty()
+    }
+
+    // Show the active page under the chrome, or leave the area to the UI.
+    fn layout(&self) {
+        let _ = self.ui.set_bounds(self.full_bounds());
+        let page = self.page_bounds();
+        for tab in &self.tabs {
+            let _ = tab.webview.set_bounds(Rect {
+                position: page.position,
+                size: page.size,
+            });
+            let visible = self.active == Some(tab.id) && !self.settings_open && Self::has_page(tab);
+            let _ = tab.webview.set_visible(visible);
+        }
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| Some(tab.id) == self.active)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        let active = self.active;
+        self.tabs.iter_mut().find(|tab| Some(tab.id) == active)
+    }
+
+    fn focus_active(&self) {
+        match self.active_tab() {
+            Some(tab) if !self.settings_open && Self::has_page(tab) => {
+                let _ = tab.webview.focus();
+            }
+            _ => {
+                let _ = self.ui.focus();
+            }
+        }
+    }
+
+    fn focus_address(&self) {
+        let _ = self.ui.focus();
+        let _ = self
+            .ui
+            .evaluate_script("window.__swivlyFocusAddress && window.__swivlyFocusAddress()");
+    }
+
+    fn state_json(&self) -> Value {
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                serde_json::json!({
+                    "id": tab.id,
+                    "title": tab.title,
+                    "url": tab.url,
+                    "loading": tab.loading,
+                    "canGoBack": tab.webview.can_go_back().unwrap_or(false),
+                    "canGoForward": tab.webview.can_go_forward().unwrap_or(false),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "tabs": tabs,
+            "activeId": self.active,
+            "settingsOpen": self.settings_open,
+            "settings": self.settings,
+            "bookmarks": self.bookmarks,
+            "version": APP_VERSION,
+        })
+    }
+
+    fn broadcast(&self) {
+        let state = self.state_json().to_string();
+        let _ = self
+            .ui
+            .evaluate_script(&format!("window.__swivlyState && window.__swivlyState({state})"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Tabs
+    // -----------------------------------------------------------------------
+
+    fn create_tab(&mut self, url: Option<String>, activate: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let proxy = self.proxy.clone();
+        let nav_proxy = proxy.clone();
+        let load_proxy = proxy.clone();
+        let title_proxy = proxy.clone();
+        let popup_proxy = proxy.clone();
+        let keys_proxy = proxy.clone();
+
+        let builder = WebViewBuilder::new()
+            .with_bounds(self.page_bounds())
+            .with_visible(false)
+            .with_devtools(cfg!(debug_assertions))
+            .with_initialization_script(SHORTCUT_SCRIPT)
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_proxy.send_event(UserEvent::TabTitle(id, title));
+            })
+            .with_navigation_handler(move |url| {
+                let _ = nav_proxy.send_event(UserEvent::TabUrl(id, url));
+                true
+            })
+            .with_on_page_load_handler(move |event, _url| {
+                let started = matches!(event, PageLoadEvent::Started);
+                let _ = load_proxy.send_event(UserEvent::TabLoad(id, started));
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                let _ = popup_proxy.send_event(UserEvent::NewWindow(id, url));
+                NewWindowResponse::Deny
+            })
+            .with_ipc_handler(move |request| {
+                if let Ok(command) = serde_json::from_str::<Command>(request.body()) {
+                    let _ = keys_proxy.send_event(UserEvent::Command(command));
+                }
+            });
+
+        let builder = match &url {
+            Some(target) => builder.with_url(target),
+            None => builder,
+        };
+
+        let webview = match builder.build_as_child(&self.window) {
+            Ok(webview) => webview,
+            Err(err) => {
+                eprintln!("Swivly: could not open a tab: {err}");
+                return;
+            }
+        };
+
+        let tab = Tab {
+            id,
+            webview,
+            url: url.clone().unwrap_or_default(),
+            title: String::from("New Tab"),
+            loading: url.is_some(),
+        };
+        self.tabs.push(tab);
+
+        if activate {
+            self.active = Some(id);
+        }
+        self.layout();
+        if activate {
+            self.focus_active();
+        }
+        self.broadcast();
+    }
+
+    fn select_tab(&mut self, id: u32) {
+        if !self.tabs.iter().any(|tab| tab.id == id) {
+            return;
+        }
+        self.active = Some(id);
+        self.layout();
+        self.focus_active();
+        self.broadcast();
+    }
+
+    fn close_tab(&mut self, id: u32) {
+        let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.tabs.remove(pos);
+
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.create_tab(None, true);
+            return;
+        }
+        if self.active == Some(id) {
+            let next = self.tabs.get(pos).or_else(|| self.tabs.last());
+            self.active = next.map(|tab| tab.id);
+        }
+        self.layout();
+        self.focus_active();
+        self.broadcast();
+    }
+
+    fn cycle_tab(&mut self, step: isize) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let Some(pos) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) else {
+            return;
+        };
+        let len = self.tabs.len() as isize;
+        let next = (pos as isize + step).rem_euclid(len) as usize;
+        let id = self.tabs[next].id;
+        self.select_tab(id);
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation
+    // -----------------------------------------------------------------------
+
+    fn to_target(&self, input: &str) -> Option<String> {
+        let text = input.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if text.contains("://") || text.starts_with("about:") || text.starts_with("data:") {
+            return Some(text.to_string());
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with("localhost") || lower.starts_with("127.0.0.1") {
+            return Some(format!("http://{text}"));
+        }
+        // A single word with a dot and a short suffix is a web address.
+        let no_spaces = !text.contains(char::is_whitespace);
+        let dot = text.find('.');
+        if no_spaces && dot.is_some() && text.rsplit('.').next().map_or(false, |tld| {
+            let tld = tld.split(['/', ':', '?', '#']).next().unwrap_or("");
+            tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+        }) {
+            return Some(format!("https://{text}"));
+        }
+        let engine = search_prefix(&self.settings.search_engine);
+        Some(format!("{engine}{}", url_encode(text)))
+    }
+
+    fn load_in_active(&mut self, target: String) {
+        let home_blank = target == "about:blank";
+        if let Some(tab) = self.active_tab_mut() {
+            tab.url = if home_blank { String::new() } else { target.clone() };
+            tab.loading = true;
+            let _ = tab.webview.load_url(&target);
+        }
+        self.layout();
+        self.broadcast();
+    }
+
+    fn navigate(&mut self, input: &str) {
+        let Some(target) = self.to_target(input) else {
+            return;
+        };
+        if target.starts_with("swivly://") {
+            self.go_home();
+            return;
+        }
+        self.load_in_active(target);
+    }
+
+    fn go_home(&mut self) {
+        let home = self.settings.homepage.clone();
+        if home.is_empty() || home == "newtab" || home.starts_with("swivly://") {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.title = String::from("New Tab");
+                tab.loading = false;
+                // Keep the url empty so the UI draws the new tab page.
+                tab.url = String::new();
+                let _ = tab.webview.load_url("about:blank");
+            }
+            self.layout();
+            self.broadcast();
+        } else if let Some(target) = self.to_target(&home) {
+            self.load_in_active(target);
+        }
+    }
+
+    fn reload(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if !tab.url.is_empty() {
+                tab.loading = true;
+                let _ = tab.webview.reload();
+            }
+        }
+        self.broadcast();
+    }
+
+    fn go_back(&mut self) {
+        if let Some(tab) = self.active_tab() {
+            let _ = tab.webview.go_back();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(tab) = self.active_tab() {
+            let _ = tab.webview.go_forward();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bookmarks
+    // -----------------------------------------------------------------------
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if !is_web_url(&tab.url) {
+            return;
+        }
+        let url = tab.url.clone();
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
+            self.bookmarks.remove(pos);
+        } else {
+            let title = if tab.title.trim().is_empty() { url.clone() } else { tab.title.clone() };
+            self.bookmarks.push(Bookmark { title, url });
+        }
+        save_bookmarks(&self.bookmarks);
+        self.broadcast();
+    }
+
+    fn remove_bookmark(&mut self, url: &str) {
+        self.bookmarks.retain(|b| b.url != url);
+        save_bookmarks(&self.bookmarks);
+        self.broadcast();
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings
+    // -----------------------------------------------------------------------
+
+    fn set_settings(&mut self, patch: Value) {
+        let (Value::Object(mut base), Value::Object(patch)) =
+            (serde_json::to_value(&self.settings).unwrap_or(Value::Null), patch)
+        else {
+            return;
+        };
+        for (key, value) in patch {
+            if base.contains_key(&key) {
+                base.insert(key, value);
+            }
+        }
+        if let Ok(next) = serde_json::from_value::<Settings>(Value::Object(base)) {
+            self.settings = next;
+            save_settings(&self.settings);
+            self.broadcast();
+        }
+    }
+
+    fn set_settings_open(&mut self, open: bool) {
+        self.settings_open = open;
+        self.layout();
+        self.focus_active();
+        self.broadcast();
+    }
+
+    // -----------------------------------------------------------------------
+    // Events
+    // -----------------------------------------------------------------------
+
+    fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::Ready => self.broadcast(),
+            Command::NewTab { url } => self.create_tab(url.filter(|u| !u.is_empty()), true),
+            Command::CloseTab { id } => self.close_tab(id),
+            Command::CloseActive => {
+                if let Some(id) = self.active {
+                    self.close_tab(id);
+                }
+            }
+            Command::ActivateTab { id } => self.select_tab(id),
+            Command::NextTab => self.cycle_tab(1),
+            Command::PrevTab => self.cycle_tab(-1),
+            Command::Navigate { text } => self.navigate(&text),
+            Command::Back => self.go_back(),
+            Command::Forward => self.go_forward(),
+            Command::Reload => self.reload(),
+            Command::Home => self.go_home(),
+            Command::FocusContent => self.focus_active(),
+            Command::FocusAddress => self.focus_address(),
+            Command::ToggleBookmark => self.toggle_bookmark(),
+            Command::RemoveBookmark { url } => self.remove_bookmark(&url),
+            Command::SettingsOpen { open } => self.set_settings_open(open),
+            Command::SetSettings { settings } => self.set_settings(settings),
+            Command::OpenRepo => self.create_tab(Some(REPO_URL.to_string()), true),
+        }
+    }
+
+    fn handle_user_event(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::Command(command) => self.handle_command(command),
+            UserEvent::TabTitle(id, title) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.title = if title.is_empty() { String::from("Untitled") } else { title };
+                }
+                self.broadcast();
+            }
+            UserEvent::TabUrl(id, url) => {
+                if url == "about:blank" {
+                    return;
+                }
+                let mut found = false;
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.url = url;
+                    found = true;
+                }
+                if found {
+                    self.layout();
+                    self.broadcast();
+                }
+            }
+            UserEvent::TabLoad(id, started) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.loading = started;
+                }
+                self.broadcast();
+            }
+            UserEvent::NewWindow(id, url) => {
+                if is_web_url(&url) && self.tabs.iter().any(|tab| tab.id == id) {
+                    self.create_tab(Some(url), true);
+                }
+            }
+        }
+    }
+
+    fn save_session(&self) {
+        let urls: Vec<&str> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.url.as_str())
+            .filter(|url| is_web_url(url))
+            .collect();
+        let dir = data_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("session.json"), serde_json::json!({ "urls": urls }).to_string());
+    }
+}
+
+// Percent-encode a search query.
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+fn main() -> wry::Result<()> {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title(APP_NAME)
+        .with_inner_size(LogicalSize::new(1280.0, 840.0))
+        .with_min_inner_size(LogicalSize::new(680.0, 460.0))
+        .build(&event_loop)
+        .expect("could not create the window");
+
+    let scale = window.scale_factor();
+    let size = window.inner_size();
+    let ui_width = size.width as f64 / scale;
+    let ui_height = size.height as f64 / scale;
+
+    let ui_proxy = proxy.clone();
+    let ui = WebViewBuilder::new()
+        .with_html(UI_HTML)
+        .with_bounds(Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(ui_width, ui_height).into(),
+        })
+        .with_ipc_handler(move |request| {
+            if let Ok(command) = serde_json::from_str::<Command>(request.body()) {
+                let _ = ui_proxy.send_event(UserEvent::Command(command));
+            }
+        })
+        .build_as_child(&window)?;
+
+    let settings = load_settings();
+    let restore = if settings.restore_session { load_session() } else { Vec::new() };
+
+    let mut app = App {
+        window,
+        ui,
+        tabs: Vec::new(),
+        next_id: 1,
+        active: None,
+        settings_open: false,
+        settings,
+        bookmarks: load_bookmarks(),
+        proxy,
+    };
+
+    if restore.is_empty() {
+        app.create_tab(None, true);
+    } else {
+        for url in restore {
+            app.create_tab(Some(url), false);
+        }
+        if let Some(last) = app.tabs.last().map(|tab| tab.id) {
+            app.select_tab(last);
+        }
+    }
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                app.save_session();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. }
+            | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
+                app.layout();
+            }
+            Event::UserEvent(event) => app.handle_user_event(event),
+            _ => {}
+        }
+    });
+}
