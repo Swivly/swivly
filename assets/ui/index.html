@@ -477,9 +477,19 @@ function activeTab() {
   return state.tabs.find((tab) => tab.id === state.activeId) || null;
 }
 
+let findWasOpen = false;
+
 window.__swivlyState = (next) => {
+  const findOpened = !!next.findOpen && !findWasOpen;
+  findWasOpen = !!next.findOpen;
   state = next;
   render();
+  if (findOpened) {
+    setTimeout(() => {
+      ui.findInput.focus();
+      ui.findInput.select();
+    }, 0);
+  }
 };
 
 window.__swivlyFocusAddress = () => {

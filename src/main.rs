@@ -43,19 +43,47 @@ const SHORTCUT_SCRIPT: &str = r#"
 (() => {
   if (window.__swivlyKeys) return;
   window.__swivlyKeys = true;
+  // Keys pressed inside a child frame go to the top page, which talks to Rust.
+  const isTop = window === window.top;
+  const send = (msg) => {
+    try {
+      if (isTop && window.ipc && window.ipc.postMessage) {
+        window.ipc.postMessage(JSON.stringify(msg));
+      } else if (!isTop) {
+        window.top.postMessage({ __swivlyKey: msg }, '*');
+      }
+    } catch (_) {}
+  };
+  if (isTop) {
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.__swivlyKey) send(e.data.__swivlyKey);
+    });
+  }
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      send({ cmd: 'findOpen', open: false });
+      return;
+    }
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
     const k = e.key.toLowerCase();
     let msg = null;
-    if (k === 't') msg = { cmd: 'newTab' };
+    if (k === 't' && e.shiftKey) msg = { cmd: 'reopenTab' };
+    else if (k === 't') msg = { cmd: 'newTab' };
     else if (k === 'w') msg = { cmd: 'closeActive' };
     else if (k === 'l') msg = { cmd: 'focusAddress' };
     else if (k === 'r') msg = { cmd: 'reload' };
     else if (k === 'd') msg = { cmd: 'toggleBookmark' };
+    else if (k === ',') msg = { cmd: 'settingsOpen', open: true };
+    else if (k === 'h') msg = { cmd: 'historyOpen', open: true };
+    else if (k === 'j') msg = { cmd: 'downloadsOpen', open: true };
+    else if (k === 'f') msg = { cmd: 'findOpen', open: true };
+    else if (k === '=' || k === '+') msg = { cmd: 'zoom', dir: 1 };
+    else if (k === '-') msg = { cmd: 'zoom', dir: -1 };
+    else if (k === '0') msg = { cmd: 'zoom', dir: 0 };
     else if (k === 'tab') msg = e.shiftKey ? { cmd: 'prevTab' } : { cmd: 'nextTab' };
     if (msg) {
       e.preventDefault();
-      try { window.ipc.postMessage(JSON.stringify(msg)); } catch (_) {}
+      send(msg);
     }
   }, true);
 })();
@@ -1291,7 +1319,11 @@ impl App {
             Command::FindOpen { open } => {
                 self.find_open = open;
                 self.layout();
-                self.focus_active();
+                if open {
+                    let _ = self.ui.focus();
+                } else {
+                    self.focus_active();
+                }
                 self.broadcast();
             }
             Command::FindInPage { text, forward } => {

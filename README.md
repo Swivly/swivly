@@ -32,7 +32,9 @@ use the same renderer as other apps on your machine.
 Shortcuts: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Shift+T` reopen tab,
 `Ctrl+L` address bar, `Ctrl+R` reload, `Ctrl+D` favorite, `Ctrl+Tab` next
 tab, `Ctrl+F` find, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+,` settings.
-Zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0`.
+Zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0`. Shortcuts work while you type in a
+page or in a frame inside it. The built-in PDF viewer page does not pass
+keys to Swivly, so click the toolbar or another tab to use them there.
 
 ## Run it
 
