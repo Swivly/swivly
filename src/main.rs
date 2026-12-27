@@ -8,11 +8,13 @@
 
 mod engine;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,7 +28,9 @@ use windows_sys::Win32::Foundation::HWND;
 #[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, ValidateRect};
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+#[cfg(windows)]
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 const APP_NAME: &str = "Swivly";
 // Tab strip (38) + toolbar (50) + favorites bar (34), in logical pixels.
@@ -42,6 +46,9 @@ const DEFAULT_ACCOUNT_SERVER: &str = "https://swivly.cyou";
 // The extensions site. Extension management lives there, and it talks to
 // the app while it is open in a tab.
 const EXTENSIONS_SITE: &str = "https://extensions.swivly.cyou/";
+// Another Swivly window on this computer listens on this port. A link opened
+// from another app goes to that window. A second start sends its URL there.
+const INSTANCE_PORT: u16 = 48573;
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 
@@ -148,6 +155,7 @@ struct ExtensionInfo {
     description: String,
     matches: Vec<String>,
     enabled: bool,
+    native: bool,
 }
 
 // One extension in the list shown in Settings. It comes from a catalog source.
@@ -259,6 +267,10 @@ struct ExtensionManifest {
     css: Vec<String>,
     #[serde(alias = "run_at")]
     run_at: String,
+    #[serde(rename = "manifest_version", alias = "manifestVersion")]
+    manifest_version: Option<u32>,
+    #[serde(rename = "default_locale", alias = "defaultLocale")]
+    default_locale: String,
     #[serde(rename = "content_scripts", alias = "contentScripts")]
     content_scripts: Vec<ContentScript>,
 }
@@ -299,6 +311,12 @@ fn data_dir() -> PathBuf {
         return PathBuf::from(xdg).join("swivly");
     }
     PathBuf::from(env::var("HOME").unwrap_or_default()).join(".config/swivly")
+}
+
+// WebView2 keeps its own data (cookies, cache, extensions) here. All webviews
+// share this folder, so all of them have the same options.
+fn webview_data_dir() -> PathBuf {
+    data_dir().join("webview2")
 }
 
 fn load_settings() -> Settings {
@@ -675,6 +693,766 @@ fn read_zip_source(text: &str) -> Result<(Vec<u8>, String), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Passwords
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PasswordEntry {
+    id: String,
+    name: String,
+    url: String,
+    host: String,
+    username: String,
+    secret: String,
+}
+
+#[derive(Clone, Serialize)]
+struct PasswordInfo {
+    id: String,
+    name: String,
+    host: String,
+    username: String,
+}
+
+fn load_passwords() -> Vec<PasswordEntry> {
+    fs::read_to_string(data_dir().join("passwords.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_passwords(items: &[PasswordEntry]) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(items) {
+        let _ = fs::write(dir.join("passwords.json"), text);
+    }
+}
+
+fn password_infos(items: &[PasswordEntry]) -> Vec<PasswordInfo> {
+    items
+        .iter()
+        .map(|p| PasswordInfo {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            host: p.host.clone(),
+            username: p.username.clone(),
+        })
+        .collect()
+}
+
+fn new_password_id(n: usize) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("pw-{nanos}-{n}")
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push(((b & 0x0f) << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push(((c & 0x03) << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+// Lock a password to the current Windows user with DPAPI. Other programs and
+// other users cannot read it.
+#[cfg(windows)]
+fn protect_secret(plain: &str) -> String {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
+    unsafe {
+        let bytes = plain.as_bytes();
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: bytes.len() as u32,
+            pbData: bytes.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &mut output,
+        );
+        if ok == 0 || output.pbData.is_null() {
+            return format!("plain:{plain}");
+        }
+        let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let text = format!("dpapi:{}", b64_encode(data));
+        LocalFree(output.pbData as _);
+        text
+    }
+}
+
+#[cfg(windows)]
+fn unprotect_secret(secret: &str) -> String {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    if let Some(rest) = secret.strip_prefix("plain:") {
+        return rest.to_string();
+    }
+    let Some(rest) = secret.strip_prefix("dpapi:") else {
+        return String::new();
+    };
+    let Some(data) = b64_decode(rest) else {
+        return String::new();
+    };
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &mut output,
+        );
+        if ok == 0 || output.pbData.is_null() {
+            return String::new();
+        }
+        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        LocalFree(output.pbData as _);
+        text
+    }
+}
+
+#[cfg(not(windows))]
+fn protect_secret(plain: &str) -> String {
+    format!("plain:{plain}")
+}
+
+#[cfg(not(windows))]
+fn unprotect_secret(secret: &str) -> String {
+    secret.strip_prefix("plain:").unwrap_or(secret).to_string()
+}
+
+// Read CSV text with quoted fields. Handles commas, quotes, and newlines in
+// quotes, as Chrome, Edge, and Firefox exports use.
+fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            row.push(std::mem::take(&mut field));
+        } else if ch == '\n' {
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else if ch != '\r' {
+            field.push(ch);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.into_iter()
+        .filter(|r| !(r.len() == 1 && r[0].trim().is_empty()))
+        .collect()
+}
+
+// Parse a password CSV from Chrome, Edge, or Firefox. The secret field holds
+// the plain password; the caller locks it before saving.
+fn parse_password_csv(text: &str) -> Vec<PasswordEntry> {
+    let rows = parse_csv_rows(text);
+    let Some(first) = rows.first() else {
+        return Vec::new();
+    };
+    let header: Vec<String> = first.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    let has_header = header
+        .iter()
+        .any(|h| h == "url" || h == "username" || h == "password");
+    let find = |names: &[&str]| header.iter().position(|h| names.contains(&h.as_str()));
+    let (url_col, user_col, pass_col, name_col) = if has_header {
+        let url = find(&["url", "origin", "login_uri"]).unwrap_or(0);
+        let user = find(&["username", "login_username"]).unwrap_or(1);
+        let pass = find(&["password", "login_password"]).unwrap_or(2);
+        (url, user, pass, find(&["name"]))
+    } else {
+        (1, 2, 3, Some(0))
+    };
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().skip(if has_header { 1 } else { 0 }).enumerate() {
+        let Some(url) = row.get(url_col).map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        if !is_web_url(&url) {
+            continue;
+        }
+        let host = host_of(&url);
+        if host.is_empty() {
+            continue;
+        }
+        let Some(password) = row.get(pass_col).cloned() else {
+            continue;
+        };
+        let username = row.get(user_col).map(|s| s.trim().to_string()).unwrap_or_default();
+        if username.is_empty() && password.is_empty() {
+            continue;
+        }
+        let name = name_col
+            .and_then(|c| row.get(c))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| host.clone());
+        out.push(PasswordEntry {
+            id: format!("pw-{i}"),
+            name,
+            url,
+            host,
+            username,
+            secret: password,
+        });
+    }
+    out
+}
+
+// A small script for each tab: fill a saved login into the login form on the
+// same site. It only runs when the site has a saved password.
+fn password_script() -> String {
+    let items = load_passwords();
+    let mut by_host: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for item in &items {
+        let password = unprotect_secret(&item.secret);
+        if password.is_empty() || item.host.is_empty() {
+            continue;
+        }
+        by_host
+            .entry(item.host.clone())
+            .or_default()
+            .push((item.username.clone(), password));
+    }
+    if by_host.is_empty() {
+        return String::new();
+    }
+    let data = serde_json::to_string(&by_host).unwrap_or_default();
+    let mut js = String::from("(function () {\n  try {\n    var saved = ");
+    js.push_str(&data);
+    js.push_str(
+        r#";
+    var host = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+    var entries = saved[host];
+    if (!entries || !entries.length) return;
+    function setVal(el, value) {
+      try {
+        var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, value);
+      } catch (e) { el.value = value; }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    function visible(el) { return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length); }
+    function fill() {
+      try {
+        var passes = document.querySelectorAll('input[type="password"]');
+        for (var p = 0; p < passes.length; p++) {
+          var pass = passes[p];
+          if (pass.value || pass.disabled || pass.readOnly || !visible(pass)) continue;
+          var scope = pass.form || document;
+          var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
+          var idx = inputs.indexOf(pass);
+          var user = null;
+          for (var i = idx - 1; i >= 0; i--) {
+            var t = (inputs[i].type || 'text').toLowerCase();
+            if ((t === 'text' || t === 'email' || t === 'tel') && !inputs[i].value && visible(inputs[i])) { user = inputs[i]; break; }
+          }
+          var pick = entries[0];
+          if (user) {
+            for (var k = 0; k < entries.length; k++) {
+              if (entries[k][0] && entries[k][0] === user.value) { pick = entries[k]; break; }
+            }
+          }
+          if (user && !user.value && pick[0]) setVal(user, pick[0]);
+          if (pick[1]) setVal(pass, pick[1]);
+          return;
+        }
+      } catch (e) {}
+    }
+    [0, 400, 1200, 2500].forEach(function (ms) { setTimeout(fill, ms); });
+    document.addEventListener('DOMContentLoaded', fill);
+  } catch (e) {}
+})();"#,
+    );
+    js
+}
+
+// ---------------------------------------------------------------------------
+// Chrome and Edge extensions
+// ---------------------------------------------------------------------------
+
+// Replace __MSG_name__ in a manifest with the text from _locales. Chrome and
+// Edge store extension names this way.
+fn resolve_message(folder: &Path, text: &str, default_locale: &str) -> String {
+    if !text.contains("__MSG_") {
+        return text.to_string();
+    }
+    let locales_dir = folder.join("_locales");
+    let mut candidates = Vec::new();
+    if !default_locale.trim().is_empty() {
+        candidates.push(default_locale.trim().to_string());
+    }
+    candidates.push(String::from("en"));
+    candidates.push(String::from("en_US"));
+    if let Ok(entries) = fs::read_dir(&locales_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if !candidates.iter().any(|c| c == name) {
+                    candidates.push(name.to_string());
+                }
+            }
+        }
+    }
+    let mut messages: HashMap<String, String> = HashMap::new();
+    for loc in candidates {
+        let Ok(raw) = fs::read_to_string(locales_dir.join(&loc).join("messages.json")) else {
+            continue;
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        for (key, item) in map {
+            if let Some(msg) = item.get("message").and_then(|m| m.as_str()) {
+                messages
+                    .entry(key.to_ascii_lowercase())
+                    .or_insert_with(|| msg.to_string());
+            }
+        }
+        if !messages.is_empty() {
+            break;
+        }
+    }
+    if messages.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("__MSG_") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 6..];
+        if let Some(end) = after.find("__") {
+            let key = after[..end].to_ascii_lowercase();
+            match messages.get(&key) {
+                Some(msg) => out.push_str(msg),
+                None => {
+                    out.push_str("__MSG_");
+                    out.push_str(&after[..end]);
+                    out.push_str("__");
+                }
+            }
+            rest = &after[end + 2..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+// The Chromium browsers that keep unpacked extension folders on Windows.
+fn chrome_extension_dirs() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        for vendor in [
+            "Google/Chrome/User Data",
+            "Microsoft/Edge/User Data",
+            "BraveSoftware/Brave-Browser/User Data",
+            "Chromium/User Data",
+        ] {
+            let Ok(entries) = fs::read_dir(base.join(vendor)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let ext_root = entry.path().join("Extensions");
+                if ext_root.is_dir() {
+                    roots.push(ext_root);
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+// Copy installed Chrome, Edge, Brave, and Chromium extensions into Swivly's
+// extensions folder so WebView2 can load them. Returns the number added.
+fn import_chrome_extensions() -> Result<usize, String> {
+    let dest_root = extensions_dir();
+    fs::create_dir_all(&dest_root).map_err(|e| format!("{e}"))?;
+    let mut added = 0usize;
+    for root in chrome_extension_dirs() {
+        let Ok(ids) = fs::read_dir(&root) else {
+            continue;
+        };
+        for id_entry in ids.flatten() {
+            let Ok(id_name) = id_entry.file_name().into_string() else {
+                continue;
+            };
+            if id_name.trim().is_empty() {
+                continue;
+            }
+            let Ok(versions) = fs::read_dir(id_entry.path()) else {
+                continue;
+            };
+            let mut version_dirs: Vec<PathBuf> = versions
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join("manifest.json").is_file())
+                .collect();
+            version_dirs.sort();
+            let Some(src) = version_dirs.pop() else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(src.join("manifest.json")) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<ExtensionManifest>(&text) else {
+                continue;
+            };
+            if manifest.manifest_version.is_none() {
+                continue;
+            }
+            let folder_id = format!("chrome-{}", safe_folder_id(&id_name));
+            let dest = dest_root.join(&folder_id);
+            if dest.join("manifest.json").is_file() {
+                continue;
+            }
+            let _ = fs::remove_dir_all(&dest);
+            if copy_dir_all(&src, &dest).is_ok() {
+                added += 1;
+            }
+        }
+    }
+    Ok(added)
+}
+
+// WebView2 runs Chrome and Edge extensions itself: content scripts, background
+// workers, storage, and tabs are handled by the engine. This keeps the
+// extensions in the WebView2 profile in step with the folders in the Swivly
+// data folder and with the on/off boxes.
+#[cfg(windows)]
+mod native_ext {
+    use super::*;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2BrowserExtension, ICoreWebView2Profile7, ICoreWebView2_13,
+    };
+    use webview2_com::{
+        take_pwstr, wait_with_pump, BrowserExtensionEnableCompletedHandler,
+        BrowserExtensionRemoveCompletedHandler, ProfileAddBrowserExtensionCompletedHandler,
+        ProfileGetBrowserExtensionsCompletedHandler,
+    };
+    use windows_core::{Interface, HSTRING, PWSTR};
+
+    struct ProfileExt {
+        id: String,
+        name: String,
+        enabled: bool,
+        obj: ICoreWebView2BrowserExtension,
+    }
+
+    fn map_path() -> PathBuf {
+        data_dir().join("native-extensions.json")
+    }
+
+    fn load_map() -> HashMap<String, String> {
+        fs::read_to_string(map_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_map(map: &HashMap<String, String>) {
+        let dir = data_dir();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(map) {
+            let _ = fs::write(map_path(), text);
+        }
+    }
+
+    fn profile_of(webview: &WebView) -> Result<ICoreWebView2Profile7, String> {
+        let wv = webview.webview();
+        let profile = unsafe {
+            wv.cast::<ICoreWebView2_13>()
+                .map_err(|e| format!("{e}"))?
+                .Profile()
+                .map_err(|e| format!("{e}"))?
+        };
+        profile.cast::<ICoreWebView2Profile7>().map_err(|e| format!("{e}"))
+    }
+
+    fn list_extensions(profile: &ICoreWebView2Profile7) -> Result<Vec<ProfileExt>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+            let value = match (result, list) {
+                (Ok(()), Some(list)) => Ok(list),
+                (Err(err), _) => Err(format!("{err}")),
+                _ => Err(String::from("WebView2 did not return an extension list")),
+            };
+            let _ = tx.send(value);
+            Ok(())
+        }));
+        unsafe {
+            profile
+                .GetBrowserExtensions(&handler)
+                .map_err(|e| format!("{e}"))?;
+        }
+        let list = wait_with_pump(rx)
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| e.to_string())?;
+        let mut count = 0u32;
+        unsafe {
+            list.Count(&mut count).map_err(|e| format!("{e}"))?;
+        }
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(obj) = (unsafe { list.GetValueAtIndex(i) }) else {
+                continue;
+            };
+            let mut id = PWSTR::null();
+            let mut name = PWSTR::null();
+            let mut enabled = windows_core::BOOL(0);
+            unsafe {
+                let _ = obj.Id(&mut id);
+                let _ = obj.Name(&mut name);
+                let _ = obj.IsEnabled(&mut enabled);
+            }
+            out.push(ProfileExt {
+                id: take_pwstr(id),
+                name: take_pwstr(name),
+                enabled: enabled.as_bool(),
+                obj,
+            });
+        }
+        Ok(out)
+    }
+
+    fn add_extension(profile: &ICoreWebView2Profile7, path: &Path) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, _ext| {
+            let value = match result {
+                Ok(()) => Ok(()),
+                Err(err) => Err(format!("{err}")),
+            };
+            let _ = tx.send(value);
+            Ok(())
+        }));
+        let path_hs = HSTRING::from(path);
+        unsafe {
+            profile
+                .AddBrowserExtension(&path_hs, &handler)
+                .map_err(|e| format!("{e}"))?;
+        }
+        wait_with_pump(rx)
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    fn enable_extension(obj: &ICoreWebView2BrowserExtension, enabled: bool) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
+            let value = match result {
+                Ok(()) => Ok(()),
+                Err(err) => Err(format!("{err}")),
+            };
+            let _ = tx.send(value);
+            Ok(())
+        }));
+        unsafe {
+            obj.Enable(enabled, &handler).map_err(|e| format!("{e}"))?;
+        }
+        wait_with_pump(rx)
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove_extension(obj: &ICoreWebView2BrowserExtension) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |result| {
+            let value = match result {
+                Ok(()) => Ok(()),
+                Err(err) => Err(format!("{err}")),
+            };
+            let _ = tx.send(value);
+            Ok(())
+        }));
+        unsafe {
+            obj.Remove(&handler).map_err(|e| format!("{e}"))?;
+        }
+        wait_with_pump(rx)
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    fn sync_inner(webview: &WebView) -> Result<(), String> {
+        let profile = profile_of(webview)?;
+        let disabled = disabled_extension_ids();
+        let folders: Vec<(String, PathBuf, String)> = scan_extensions()
+            .into_iter()
+            .filter(|e| e.native)
+            .map(|e| (e.id.clone(), extensions_dir().join(&e.id), e.name.clone()))
+            .collect();
+        let mut map = load_map();
+        let mut list = list_extensions(&profile)?;
+
+        // Drop profile extensions whose folder is gone, and stale map entries.
+        let folder_ids: HashSet<String> = folders.iter().map(|f| f.0.clone()).collect();
+        let mut kept = HashMap::new();
+        for (folder_id, webview_id) in map.drain() {
+            if folder_ids.contains(&folder_id) {
+                kept.insert(folder_id, webview_id);
+            } else if let Some(ext) = list.iter().find(|e| e.id == webview_id) {
+                let _ = remove_extension(&ext.obj);
+            }
+        }
+        map = kept;
+        map.retain(|_, webview_id| list.iter().any(|e| &e.id == webview_id));
+
+        for (folder_id, path, name) in folders {
+            let enabled = !disabled.contains(&folder_id);
+            if !map.contains_key(&folder_id) {
+                let known: HashSet<String> = map.values().cloned().collect();
+                let existing = list
+                    .iter()
+                    .find(|e| !known.contains(&e.id) && e.name == name)
+                    .map(|e| e.id.clone());
+                let webview_id = match existing {
+                    Some(id) => Some(id),
+                    None => {
+                        let before: HashSet<String> = list.iter().map(|e| e.id.clone()).collect();
+                        add_extension(&profile, &path)?;
+                        list = list_extensions(&profile)?;
+                        list.iter()
+                            .find(|e| !before.contains(&e.id))
+                            .or_else(|| list.iter().find(|e| !known.contains(&e.id) && e.name == name))
+                            .map(|e| e.id.clone())
+                    }
+                };
+                if let Some(id) = webview_id {
+                    map.insert(folder_id.clone(), id);
+                }
+            }
+            if !list.iter().any(|e| Some(&e.id) == map.get(&folder_id)) {
+                list = list_extensions(&profile)?;
+            }
+            if let Some(ext) = list.iter().find(|e| Some(&e.id) == map.get(&folder_id)) {
+                if ext.enabled != enabled {
+                    let _ = enable_extension(&ext.obj, enabled);
+                }
+            }
+        }
+        save_map(&map);
+        Ok(())
+    }
+
+    pub fn sync_native_extensions(webview: &WebView) {
+        if let Err(err) = sync_inner(webview) {
+            eprintln!("Swivly: could not update Chrome extensions: {err}");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod native_ext {
+    use super::*;
+    pub fn sync_native_extensions(_webview: &WebView) {}
+}
+
+// ---------------------------------------------------------------------------
 // Account: sign up, log in, and sync data with the Swivly account site.
 // ---------------------------------------------------------------------------
 
@@ -814,12 +1592,14 @@ fn scan_extensions() -> Vec<ExtensionInfo> {
         for cs in &manifest.content_scripts {
             matches.extend(cs.matches.iter().cloned());
         }
+        let name = resolve_message(&entry.path(), &manifest.name, &manifest.default_locale);
         list.push(ExtensionInfo {
             enabled: !disabled.contains(&id),
-            name: if manifest.name.is_empty() { id.clone() } else { manifest.name },
+            name: if name.trim().is_empty() { id.clone() } else { name },
             version: manifest.version,
             description: manifest.description,
             matches,
+            native: manifest.manifest_version.is_some(),
             id,
         });
     }
@@ -961,6 +1741,11 @@ fn extensions_script() -> String {
         let Ok(manifest) = serde_json::from_str::<ExtensionManifest>(&text) else {
             continue;
         };
+        // Chrome and Edge extensions run in WebView2 itself, not through this
+        // simple content script injector. Only Swivly's own simple format goes here.
+        if manifest.manifest_version.is_some() {
+            continue;
+        }
 
         // Each block is (match patterns, run_at, js, css).
         let mut blocks: Vec<(Vec<String>, String, String, String)> = Vec::new();
@@ -1111,6 +1896,10 @@ enum Command {
     OpenAccountPage { server: String },
     CommandOpen { open: bool },
     MoveTab { id: u32, target: u32, after: bool },
+    ImportPasswords { path: String },
+    DeletePassword { id: String },
+    ClearPasswords,
+    ImportChromeExtensions,
 }
 
 enum UserEvent {
@@ -1126,6 +1915,8 @@ enum UserEvent {
     ExtensionInstalled(String, Result<String, String>),
     AccountAuthed(Result<(String, String, String), String>),
     AccountSynced(Result<SyncOutcome, String>, String),
+    ChromeExtensionsImported(Result<usize, String>),
+    OpenUrl(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,6 +1946,7 @@ struct App {
     extension_message: String,
     account: Account,
     account_message: String,
+    password_message: String,
     command_open: bool,
     engine: Option<EngineWindow>,
     history: Vec<HistoryEntry>,
@@ -1284,6 +2076,8 @@ impl App {
                 "lastSync": self.account.last_sync,
             },
             "accountMessage": self.account_message,
+            "passwords": password_infos(&load_passwords()),
+            "passwordMessage": self.password_message,
             "commandOpen": self.command_open,
             "history": self.history,
             "historyOpen": self.history_open,
@@ -1344,11 +2138,16 @@ impl App {
         let keys_proxy = proxy.clone();
         let download_proxy = proxy.clone();
 
-        let builder = WebViewBuilder::new()
+        let mut web_context = WebContext::new(Some(webview_data_dir()));
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+        #[cfg(windows)]
+        let builder = builder.with_browser_extensions_enabled(true);
+        let init_script = format!("{SHORTCUT_SCRIPT}\n{}\n{}", password_script(), extensions_script());
+        let builder = builder
             .with_bounds(self.page_bounds())
             .with_visible(false)
             .with_devtools(cfg!(debug_assertions))
-            .with_initialization_script(format!("{SHORTCUT_SCRIPT}\n{}", extensions_script()))
+            .with_initialization_script(init_script)
             .with_document_title_changed_handler(move |title| {
                 let _ = title_proxy.send_event(UserEvent::TabTitle(id, title));
             })
@@ -1599,6 +2398,12 @@ impl App {
         }
     }
 
+    // Turn the native Chrome and Edge extensions on or off to match the
+    // saved list. The UI webview shares the WebView2 profile with the tabs.
+    fn apply_native_extensions(&mut self) {
+        native_ext::sync_native_extensions(&self.ui);
+    }
+
     fn refresh_catalog(&mut self) {
         let sources = self.extension_sources.clone();
         let proxy = self.proxy.clone();
@@ -1768,10 +2573,12 @@ impl App {
                 }
                 save_disabled_extensions(&disabled);
                 self.extensions = scan_extensions();
+                self.apply_native_extensions();
                 self.broadcast();
             }
             Command::ReloadExtensions => {
                 self.extensions = scan_extensions();
+                self.apply_native_extensions();
                 self.broadcast();
             }
             Command::OpenExtensionsFolder => open_folder(&extensions_dir()),
@@ -2101,6 +2908,76 @@ impl App {
                 self.layout();
                 self.broadcast();
             }
+            Command::ImportPasswords { path } => {
+                let raw = if path.trim().is_empty() {
+                    downloads_dir().join("passwords.csv")
+                } else {
+                    PathBuf::from(path.trim())
+                };
+                self.password_message = match fs::read_to_string(&raw) {
+                    Ok(text) => {
+                        let found = parse_password_csv(&text);
+                        if found.is_empty() {
+                            String::from(
+                                "No passwords found in that file. Export the CSV from Chrome, Edge, or Firefox first.",
+                            )
+                        } else {
+                            let mut items = load_passwords();
+                            let mut added = 0usize;
+                            let mut updated = 0usize;
+                            for (i, entry) in found.into_iter().enumerate() {
+                                let secret = protect_secret(&entry.secret);
+                                if let Some(old) = items
+                                    .iter_mut()
+                                    .find(|p| p.host == entry.host && p.username == entry.username)
+                                {
+                                    old.name = entry.name;
+                                    old.url = entry.url;
+                                    old.secret = secret;
+                                    updated += 1;
+                                } else {
+                                    items.push(PasswordEntry {
+                                        id: new_password_id(i),
+                                        name: entry.name,
+                                        url: entry.url,
+                                        host: entry.host,
+                                        username: entry.username,
+                                        secret,
+                                    });
+                                    added += 1;
+                                }
+                            }
+                            save_passwords(&items);
+                            format!(
+                                "Imported {added} passwords and updated {updated}. They fill in on their sites in new tabs."
+                            )
+                        }
+                    }
+                    Err(err) => format!("Could not read {}: {err}", raw.display()),
+                };
+                self.broadcast();
+            }
+            Command::DeletePassword { id } => {
+                let mut items = load_passwords();
+                items.retain(|p| p.id != id);
+                save_passwords(&items);
+                self.password_message = String::from("Password removed.");
+                self.broadcast();
+            }
+            Command::ClearPasswords => {
+                save_passwords(&[]);
+                self.password_message = String::from("All saved passwords were removed.");
+                self.broadcast();
+            }
+            Command::ImportChromeExtensions => {
+                self.extension_message = String::from("Looking for Chrome and Edge extensions...");
+                self.broadcast();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = import_chrome_extensions();
+                    let _ = proxy.send_event(UserEvent::ChromeExtensionsImported(result));
+                });
+            }
         }
     }
 
@@ -2192,6 +3069,7 @@ impl App {
                     Err(err) => format!("Could not install {label}: {err}"),
                 };
                 self.extensions = scan_extensions();
+                self.apply_native_extensions();
                 let installed: Vec<String> = self.extensions.iter().map(|e| e.id.clone()).collect();
                 for item in &mut self.catalog {
                     item.installed = installed.contains(&item.id);
@@ -2241,6 +3119,32 @@ impl App {
                     }
                 }
                 self.broadcast();
+            }
+            UserEvent::ChromeExtensionsImported(result) => {
+                match result {
+                    Ok(count) => {
+                        self.extensions = scan_extensions();
+                        self.apply_native_extensions();
+                        self.extension_message = if count == 0 {
+                            String::from(
+                                "No new Chrome or Edge extensions found. Extensions already imported are kept.",
+                            )
+                        } else {
+                            format!(
+                                "Imported {count} Chrome or Edge extensions. Restart Swivly if one does not start."
+                            )
+                        };
+                    }
+                    Err(err) => self.extension_message = format!("Could not import extensions: {err}"),
+                }
+                self.broadcast();
+            }
+            UserEvent::OpenUrl(text) => {
+                if text == "newtab" {
+                    self.create_tab(None, true);
+                } else if is_web_url(&text) || text.starts_with("file://") {
+                    self.create_tab(Some(text), true);
+                }
             }
             UserEvent::EngineLoaded { url, result } => {
                 if let Some(eng) = self.engine.as_mut() {
@@ -2469,7 +3373,67 @@ fn fetch_page(url: &str) -> Result<String, String> {
 // Start
 // ---------------------------------------------------------------------------
 
+// URLs and local .html files from the command line. Windows passes a link
+// like this when Swivly is the default browser.
+fn collect_open_urls(args: &[String]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--engine" {
+            skip_next = true;
+            continue;
+        }
+        if is_web_url(arg) || arg.starts_with("file://") {
+            urls.push(arg.clone());
+            continue;
+        }
+        if !arg.starts_with('-') {
+            let path = PathBuf::from(arg);
+            let is_page = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "pdf"))
+                .unwrap_or(false);
+            if is_page && path.is_file() {
+                let text = arg.replace('\\', "/").replace(' ', "%20");
+                urls.push(format!("file:///{}", text.trim_start_matches('/')));
+            }
+        }
+    }
+    urls
+}
+
+// Hand links to the Swivly window that is already open. Returns true when
+// another Swivly got the message.
+fn send_to_running(urls: &[String]) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", INSTANCE_PORT)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    if urls.is_empty() {
+        let _ = writeln!(stream, "newtab");
+    } else {
+        for url in urls {
+            let _ = writeln!(stream, "{url}");
+        }
+    }
+    let _ = stream.flush();
+    true
+}
+
 fn main() -> wry::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let startup_urls = collect_open_urls(&args);
+    // If Swivly is already open, hand the link to that window and stop.
+    if send_to_running(&startup_urls) {
+        return Ok(());
+    }
+    let listener = TcpListener::bind(("127.0.0.1", INSTANCE_PORT)).ok();
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -2488,7 +3452,11 @@ fn main() -> wry::Result<()> {
     let ui_height = size.height as f64 / scale;
 
     let ui_proxy = proxy.clone();
-    let ui = WebViewBuilder::new()
+    let mut ui_context = WebContext::new(Some(webview_data_dir()));
+    let ui_builder = WebViewBuilder::new_with_web_context(&mut ui_context);
+    #[cfg(windows)]
+    let ui_builder = ui_builder.with_browser_extensions_enabled(true);
+    let ui = ui_builder
         .with_html(UI_HTML)
         .with_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
@@ -2519,6 +3487,7 @@ fn main() -> wry::Result<()> {
         extension_message: String::new(),
         account: load_account(),
         account_message: String::new(),
+        password_message: String::new(),
         command_open: false,
         engine: None,
         history: load_history(),
@@ -2544,12 +3513,31 @@ fn main() -> wry::Result<()> {
             app.select_tab(last);
         }
     }
+    for url in startup_urls {
+        app.create_tab(Some(url), true);
+    }
 
     app.refresh_catalog();
+    app.apply_native_extensions();
+
+    // Links from other apps come in on localhost and open in a new tab.
+    if let Some(listener) = listener {
+        let link_proxy = app.proxy.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let text = line.trim().to_string();
+                    if !text.is_empty() {
+                        let _ = link_proxy.send_event(UserEvent::OpenUrl(text));
+                    }
+                }
+            }
+        });
+    }
 
     // "swivly --engine" opens the own-engine window at start. An optional
     // http or https URL after it loads that page instead of the demo.
-    let args: Vec<String> = env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--engine") {
         let url = args.get(pos + 1).cloned().filter(|u| is_web_url(u));
         app.open_engine(&event_loop, url);
@@ -2794,5 +3782,60 @@ mod tests {
         assert!(!is_extension_manager_url("https://evil.com/extensions.swivly.cyou"));
         assert!(!is_extension_manager_url("https://not-extensions.swivly.cyou/"));
         assert!(!is_extension_manager_url(""));
+    }
+
+    #[test]
+    fn password_csv_imports_chrome_edge_and_firefox_exports() {
+        let chrome = "name,url,username,password\nExample,https://example.com/login,me@example.com,\"pa,ss\"\n";
+        let list = parse_password_csv(chrome);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].host, "example.com");
+        assert_eq!(list[0].name, "Example");
+        assert_eq!(list[0].username, "me@example.com");
+        assert_eq!(list[0].secret, "pa,ss");
+
+        let firefox = "\"url\",\"username\",\"password\",\"httpRealm\"\n\"https://www.example.org/\",\"bob\",\"s3cret\",\"\"\n\"android://abc@com.app/\",\"x\",\"y\",\"\"\n";
+        let list = parse_password_csv(firefox);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].host, "example.org");
+        assert_eq!(list[0].name, "example.org");
+        assert_eq!(list[0].username, "bob");
+        assert_eq!(list[0].secret, "s3cret");
+
+        let no_header = "My site,https://plain.test/,joe,pass2\n";
+        let list = parse_password_csv(no_header);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "My site");
+        assert_eq!(list[0].host, "plain.test");
+        assert_eq!(list[0].username, "joe");
+        assert_eq!(list[0].secret, "pass2");
+
+        assert!(parse_password_csv("name,url,username,password\n").is_empty());
+    }
+
+    #[test]
+    fn base64_and_password_lock_round_trip() {
+        let data = b"hello \x00\xff world";
+        let text = b64_encode(data);
+        assert_eq!(b64_decode(&text).expect("decode"), data);
+        let locked = protect_secret("correct horse");
+        assert!(locked.starts_with("dpapi:") || locked.starts_with("plain:"));
+        assert_eq!(unprotect_secret(&locked), "correct horse");
+        assert_eq!(unprotect_secret("dpapi:not-base64!"), "");
+    }
+
+    #[test]
+    fn open_urls_come_from_the_command_line() {
+        let args = vec!["--engine".to_string(), "https://example.com/".to_string()];
+        assert!(collect_open_urls(&args).is_empty());
+        let args = vec![
+            "https://example.com/a".to_string(),
+            "http://test.org/".to_string(),
+        ];
+        assert_eq!(
+            collect_open_urls(&args),
+            vec!["https://example.com/a", "http://test.org/"]
+        );
+        assert!(collect_open_urls(&["notathing".to_string()]).is_empty());
     }
 }

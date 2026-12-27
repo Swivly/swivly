@@ -6,10 +6,20 @@ WebKit on macOS, WebKitGTK on Linux), so the download is small and pages
 use the same renderer as other apps on your machine.
 
 New to Swivly? Read the [user guide](docs/GUIDE.md). It shows how to
-install Swivly, search the web, and add extensions.
+install Swivly, set it as your main browser, move your passwords and
+extensions from Chrome, and search the web.
 
 ## What it does now
 
+- Windows installer (per user, no admin rights) with Start menu and desktop
+  shortcuts, an uninstaller, and entries so Windows lists Swivly as a
+  default browser
+- Links from other apps open in the open Swivly window
+- Passwords: import a CSV from Chrome, Edge, or Firefox and fill logins on
+  the same site. On Windows passwords are locked with DPAPI.
+- Chrome and Edge extensions run in the WebView2 extension engine (content
+  scripts, background workers, storage, tabs). Import installed extensions
+  from Chrome or Edge in Settings -> Extensions.
 - The Swivly icon shows on the Windows taskbar and in the window switcher
 - Tabs with favicons: open, close, switch, middle-click to close
 - Right-click a tab: duplicate, close, close others, close tabs to the right
@@ -46,7 +56,33 @@ Zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0`. Shortcuts work while you type in a
 page or in a frame inside it. The built-in PDF viewer page does not pass
 keys to Swivly, so click the toolbar or another tab to use them there.
 
-## Run it
+## Install it
+
+### Windows installer
+
+Get `Swivly-Setup-0.1.0.exe` from the GitHub Releases page (or build it
+below) and run it. It installs for your user in
+`%LOCALAPPDATA%\Programs\Swivly`, with no admin rights. It adds a Start
+menu shortcut, a desktop shortcut, an uninstaller, and the entries that
+let Windows list Swivly in **Settings -> Apps -> Default apps**. Pick
+Swivly as the default browser there.
+
+To make the installer from the source, first build the app, then run NSIS:
+
+```bat
+cargo build --release
+makensis /DAPP_VERSION=0.1.0 installer\swivly.nsi
+```
+
+The installer is written to `dist\Swivly-Setup-0.1.0.exe`. The GitHub
+Actions workflow `.github/workflows/release.yml` does the same on Windows
+and attaches the installer to a release when you push a tag like `v0.1.0`.
+
+When Swivly is the default browser, a link clicked in another app opens in
+the Swivly window that is already open. A second start sends the link to
+that window.
+
+### Run from the source
 
 You need Rust (stable) and a C linker (on Windows: Visual Studio Build Tools).
 
@@ -82,6 +118,12 @@ each page forwards the keyboard shortcuts.
 - `downloads.json` — recent downloads (up to 50)
 - `zoom.json` — zoom level per site
 - `backup.json` — written by Export, read by Import
+- `passwords.json` — imported logins. On Windows the password field is
+  locked to your user account with DPAPI. Other users and programs cannot
+  read it.
+- `webview2/` — WebView2 data (cookies, cache, and the extension list)
+- `native-extensions.json` — which WebView2 profile extension belongs to
+  which extension folder
 - `extensions/` — your extension folders
 - `extensions.json` — which extensions are turned off
 - `extension-sources.json` — the catalog source URLs (the Swivly catalog is the default)
@@ -202,13 +244,23 @@ callback or Promise), `chrome.runtime` (`id`, `getURL`, `getManifest`,
 `chrome.tabs.query` (returns the current page). Storage lives in the page's
 `localStorage` per site. `browser` is an alias for `chrome`.
 
-This means many simple Chrome and Edge extensions work, for example ones
-that only add CSS or change the page with a content script. These parts do
-NOT work yet: the extension popup, background service worker, options page,
-side panel, `chrome.tabs` control, webRequest blocking, and installing from
-the Chrome Web Store. Chrome Web Store extensions cannot be installed
-directly because WebView2 has no extension system; unpack the file and load
-the folder instead.
+**Chrome and Edge extensions run in WebView2.** WebView2 has its own
+Chrome extension engine, and Swivly turns it on. Extensions with
+`manifest_version` 2 or 3 run their content scripts, background workers,
+`chrome.storage`, `chrome.tabs`, `chrome.runtime` messaging, and more.
+Swivly keeps the list of WebView2 extensions in step with the extension
+folders and the on/off boxes, so they stay on or off across restarts.
+
+The Extensions tab in Settings has **Import Chrome and Edge extensions**.
+It copies the unpacked extensions installed in Chrome, Edge, Brave, or
+Chromium on this computer into Swivly's extensions folder and turns them
+on. Restart Swivly to restart an extension.
+
+These parts still do NOT work: the extension toolbar popup (Swivly has no
+extension toolbar yet), the options page, the side panel, `webRequest`
+blocking, and installing straight from the Chrome Web Store. For a Web
+Store extension, install it in Chrome or Edge first and press **Import
+Chrome and Edge extensions**.
 
 **Own simple format.** You can also write a small extension like this:
 
@@ -278,7 +330,9 @@ button yet.
 - No stop button.
 - No tab dragging, tab groups, vertical tabs, or reader mode yet.
 - No command bar or custom shortcut editor yet.
-- No full Chrome extension API (popup, background, options, Web Store).
+- No extension toolbar popup, options page, side panel, or webRequest
+  blocking yet. Chrome Web Store extensions come in through the Chrome or
+  Edge import.
 - No JavaScript in the own engine yet.
 - Tabs use the site's `favicon.ico`; sites that serve another icon fall back
   to a letter.

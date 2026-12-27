@@ -337,6 +337,7 @@ button:disabled { opacity: 0.45; }
         <button class="settings-tab active" role="tab" data-pane="appearance" type="button">Appearance</button>
         <button class="settings-tab" role="tab" data-pane="browsing" type="button">Browsing</button>
         <button class="settings-tab" role="tab" data-pane="extensions" type="button">Extensions</button>
+        <button class="settings-tab" role="tab" data-pane="passwords" type="button">Passwords</button>
         <button class="settings-tab" role="tab" data-pane="account" type="button">Account</button>
         <button class="settings-tab" role="tab" data-pane="advanced" type="button">Advanced</button>
       </div>
@@ -412,12 +413,28 @@ button:disabled { opacity: 0.45; }
         </div>
         <div class="settings-pane hidden" data-pane="extensions">
         <h3>Extensions</h3>
-        <p class="fav-none">Extensions are managed on the Swivly extensions site at extensions.swivly.cyou (also extensions.swivly.bond). Open the manager in a tab to install, turn on or off, reload, open the extensions folder, add catalog sources, or install a zip file.</p>
-        <p class="fav-none">Unpacked Chrome or Edge content scripts (js and css) work. Popups, background pages, and the Chrome Web Store do not work yet. Changes apply to new tabs.</p>
+        <p class="fav-none">Chrome and Edge extensions run in Swivly. This includes content scripts, background workers, storage, and tabs. Toolbar popups do not show yet. Restart Swivly to restart an extension.</p>
+        <p class="fav-none">Press <strong>Import Chrome and Edge extensions</strong> to copy the extensions installed in Chrome, Edge, Brave, or Chromium on this computer. You can also manage extensions on extensions.swivly.cyou from the manager.</p>
         <div class="ext-actions">
           <button id="ext-site" class="primary">Open extension manager</button>
+          <button id="ext-import" class="ghost">Import Chrome and Edge extensions</button>
         </div>
+        <p id="ext-msg" class="fav-none"></p>
 
+        </div>
+        <div class="settings-pane hidden" data-pane="passwords">
+        <h3>Passwords</h3>
+        <p class="fav-none">Import passwords from a CSV file that Chrome, Edge, or Firefox exported. In Chrome or Edge, open the password manager and press Export passwords. In Firefox, open about:logins, press the menu, then Export logins. The file usually goes to your Downloads folder as passwords.csv.</p>
+        <p class="fav-none">Swivly fills saved passwords into login forms on the same site. Passwords are locked to your Windows user account.</p>
+        <div class="ext-form">
+          <input id="pw-path" type="text" placeholder="C:\Users\you\Downloads\passwords.csv" spellcheck="false" aria-label="Password CSV file path">
+          <button id="pw-import" class="primary">Import CSV</button>
+        </div>
+        <p id="pw-msg" class="fav-none"></p>
+        <div id="pw-list" class="fav-list"></div>
+        <div class="ext-actions">
+          <button id="pw-clear" class="ghost">Remove all passwords</button>
+        </div>
         </div>
         <div class="settings-pane hidden" data-pane="account">
         <h3>Account</h3>
@@ -509,7 +526,8 @@ const ui = {
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
   background: $('set-background'),
   cmdbar: $('cmdbar'), cmdInput: $('cmd-input'), cmdList: $('cmd-list'),
-  engDemo: $('eng-demo'), engTab: $('eng-tab'), extSite: $('ext-site'),
+  engDemo: $('eng-demo'), engTab: $('eng-tab'), extSite: $('ext-site'), extImport: $('ext-import'), extMsg: $('ext-msg'),
+  pwPath: $('pw-path'), pwImport: $('pw-import'), pwMsg: $('pw-msg'), pwList: $('pw-list'), pwClear: $('pw-clear'),
   history: $('history'), historyClose: $('history-close'), historyDone: $('history-done'), historySearch: $('history-search'), historyList: $('history-list'), historyClear: $('history-clear'),
   downloads: $('downloads'), downloadsClose: $('downloads-close'), downloadsDone: $('downloads-done'), downloadsList: $('download-list'), downloadsFolder: $('downloads-folder'), downloadsClear: $('downloads-clear'),
   findStrip: $('findstrip'), findInput: $('find-input'), findPrev: $('find-prev'), findNext: $('find-next'), findClose: $('find-close'),
@@ -774,8 +792,42 @@ function renderTiles() {
   }
 }
 
+function renderPasswords() {
+  if (!ui.pwList) return;
+  ui.pwMsg.textContent = state.passwordMessage || '';
+  ui.pwList.textContent = '';
+  const list = state.passwords || [];
+  if (!list.length) {
+    const none = document.createElement('p');
+    none.className = 'fav-none';
+    none.textContent = 'No saved passwords yet.';
+    ui.pwList.appendChild(none);
+    return;
+  }
+  for (const item of list) {
+    const row = document.createElement('div');
+    row.className = 'fav-row';
+    const info = document.createElement('div');
+    info.className = 'fav-info';
+    const name = document.createElement('div');
+    name.className = 'fav-name';
+    name.textContent = item.name || item.host;
+    const sub = document.createElement('div');
+    sub.className = 'fav-url';
+    sub.textContent = (item.username ? item.username + ' \u00b7 ' : '') + item.host;
+    info.append(name, sub);
+    const remove = document.createElement('button');
+    remove.className = 'ghost';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => send({ cmd: 'deletePassword', id: item.id }));
+    row.append(info, remove);
+    ui.pwList.appendChild(row);
+  }
+}
+
 function renderExtensions() {
   if (!ui.extList) return;
+  if (ui.extMsg) ui.extMsg.textContent = state.extensionMessage || '';
   ui.extList.textContent = '';
   const list = state.extensions || [];
   if (!list.length) {
@@ -1209,6 +1261,7 @@ function render() {
   renderSettings();
   renderFavList();
   renderExtensions();
+  renderPasswords();
   renderExtensionSources();
   renderCatalog();
   renderAccount();
@@ -1244,6 +1297,9 @@ ui.settingsClose.addEventListener('click', () => send({ cmd: 'settingsOpen', ope
 ui.settingsDone.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
 ui.repoOpen.addEventListener('click', () => send({ cmd: 'openRepo' }));
 ui.extSite.addEventListener('click', () => send({ cmd: 'openExtensionsSite' }));
+ui.extImport.addEventListener('click', () => send({ cmd: 'importChromeExtensions' }));
+ui.pwImport.addEventListener('click', () => send({ cmd: 'importPasswords', path: ui.pwPath.value.trim() }));
+ui.pwClear.addEventListener('click', () => send({ cmd: 'clearPasswords' }));
 
 let settingsPane = 'appearance';
 function showSettingsPane(name) {
