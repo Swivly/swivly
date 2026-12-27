@@ -3452,6 +3452,7 @@ fn main() -> wry::Result<()> {
     let ui_height = size.height as f64 / scale;
 
     let ui_proxy = proxy.clone();
+    let _ = fs::create_dir_all(webview_data_dir());
     let mut ui_context = WebContext::new(Some(webview_data_dir()));
     let ui_builder = WebViewBuilder::new_with_web_context(&mut ui_context);
     #[cfg(windows)]
