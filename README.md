@@ -5,6 +5,9 @@ It uses the webview that your system already has (WebView2 on Windows,
 WebKit on macOS, WebKitGTK on Linux), so the download is small and pages
 use the same renderer as other apps on your machine.
 
+New to Swivly? Read the [user guide](docs/GUIDE.md). It shows how to
+install Swivly, search the web, and add extensions.
+
 ## What it does now
 
 - The Swivly icon shows on the Windows taskbar and in the window switcher
@@ -60,6 +63,7 @@ build is quick.
 src/main.rs            window, tabs, settings, bookmarks, IPC
 assets/ui/index.html   the browser UI: tabs, toolbar, favorites bar, new tab page, settings
 assets/branding/       logo files
+docs/GUIDE.md          the user guide
 ```
 
 Tab pages are child webviews placed under the UI. The UI and the Rust side
