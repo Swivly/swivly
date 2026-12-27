@@ -153,6 +153,11 @@ talks to the browser in that tab and lets you:
 
 The catalog comes from the public repo
 [Swivly/swivly-extensions-index](https://github.com/Swivly/swivly-extensions-index).
+Anyone can send an extension, a zip link, or another catalog source there
+with a pull request or an issue form. A GitHub Action checks each pull
+request, and `sources.json` lists other catalogs that people can add in the
+manager.
+
 The catalog JSON format is:
 
 ```json
