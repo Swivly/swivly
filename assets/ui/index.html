@@ -199,6 +199,11 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 .ext-name { font-size: 13.5px; font-weight: 600; }
 .ext-desc { font-size: 12px; color: var(--muted); }
 .ext-actions { display: flex; gap: 8px; margin-top: 10px; }
+.ext-form { display: flex; gap: 8px; margin-top: 8px; }
+.ext-form input { flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 9px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; font: inherit; font-size: 12.5px; outline: none; }
+.ext-form input:focus { border-color: var(--accent); }
+.ext-form .ghost, .ext-row .ghost { flex: none; }
+.ext-tag { flex: none; font-size: 12px; color: var(--muted); padding: 4px 0; }
 .settings-foot { display: flex; justify-content: flex-end; padding: 12px 20px; border-top: 1px solid var(--border); }
 
 /* Find bar */
@@ -368,10 +373,27 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 
         <h3>Extensions</h3>
         <div id="ext-list" class="ext-list"></div>
-        <p class="fav-none">Drop an unpacked Chrome or Edge extension folder here to load it. Content scripts (js and css) work. Popups, background pages, and the Chrome Web Store do not work yet. Changes apply to new tabs.</p>
+        <p class="fav-none">Unpacked Chrome or Edge extension folders load from the extensions folder. Content scripts (js and css) work. Popups, background pages, and the Chrome Web Store do not work yet. Changes apply to new tabs.</p>
         <div class="ext-actions">
           <button id="ext-open" class="ghost">Open extensions folder</button>
           <button id="ext-reload" class="ghost">Reload list</button>
+        </div>
+
+        <h3>Get extensions</h3>
+        <p class="fav-none">Swivly pulls its extension list from the Swivly catalog on GitHub. Add more catalog sources, or install a zip file from a URL or a path on your computer.</p>
+        <div id="ext-sources" class="ext-list"></div>
+        <form id="ext-source-form" class="ext-form" autocomplete="off">
+          <input id="ext-source-input" type="text" placeholder="Add a catalog source URL" spellcheck="false" aria-label="Catalog source URL">
+          <button type="submit" class="ghost">Add source</button>
+        </form>
+        <form id="ext-zip-form" class="ext-form" autocomplete="off">
+          <input id="ext-zip-input" type="text" placeholder="Zip file path or URL" spellcheck="false" aria-label="Zip file path or URL">
+          <button type="submit" class="ghost">Install zip</button>
+        </form>
+        <p id="ext-msg" class="fav-none"></p>
+        <div id="ext-catalog" class="ext-list"></div>
+        <div class="ext-actions">
+          <button id="ext-refresh" class="ghost">Refresh extension list</button>
         </div>
 
         <h3>Own engine (preview)</h3>
@@ -457,6 +479,8 @@ const ui = {
   customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
   background: $('set-background'), extList: $('ext-list'), extOpen: $('ext-open'), extReload: $('ext-reload'),
+  extSources: $('ext-sources'), extSourceForm: $('ext-source-form'), extSourceInput: $('ext-source-input'),
+  extZipForm: $('ext-zip-form'), extZipInput: $('ext-zip-input'), extCatalog: $('ext-catalog'), extMsg: $('ext-msg'), extRefresh: $('ext-refresh'),
   engDemo: $('eng-demo'), engTab: $('eng-tab'),
   history: $('history'), historyClose: $('history-close'), historyDone: $('history-done'), historySearch: $('history-search'), historyList: $('history-list'), historyClear: $('history-clear'),
   downloads: $('downloads'), downloadsClose: $('downloads-close'), downloadsDone: $('downloads-done'), downloadsList: $('download-list'), downloadsFolder: $('downloads-folder'), downloadsClear: $('downloads-clear'),
@@ -685,7 +709,7 @@ function renderExtensions() {
   if (!list.length) {
     const none = document.createElement('p');
     none.className = 'fav-none';
-    none.textContent = 'No extensions yet. Open the folder, add one, then press Reload list.';
+    none.textContent = 'No extensions yet. Install one from Get extensions below, or open the folder and add one.';
     ui.extList.appendChild(none);
     return;
   }
@@ -713,6 +737,83 @@ function renderExtensions() {
     info.append(sites);
     row.append(box, info);
     ui.extList.appendChild(row);
+  }
+}
+
+function renderExtensionSources() {
+  ui.extSources.textContent = '';
+  const list = state.extensionSources || [];
+  if (!list.length) {
+    const none = document.createElement('p');
+    none.className = 'fav-none';
+    none.textContent = 'No sources yet. Add a catalog URL below.';
+    ui.extSources.appendChild(none);
+    return;
+  }
+  for (const url of list) {
+    const row = document.createElement('div');
+    row.className = 'ext-row';
+    const info = document.createElement('div');
+    info.className = 'ext-info';
+    const name = document.createElement('div');
+    name.className = 'ext-name';
+    name.textContent = 'Catalog source';
+    const addr = document.createElement('div');
+    addr.className = 'ext-desc';
+    addr.textContent = url;
+    info.append(name, addr);
+    const remove = document.createElement('button');
+    remove.className = 'ghost';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => send({ cmd: 'removeExtensionSource', url }));
+    row.append(info, remove);
+    ui.extSources.appendChild(row);
+  }
+}
+
+function renderCatalog() {
+  ui.extCatalog.textContent = '';
+  ui.extMsg.textContent = state.extensionMessage || '';
+  const list = state.catalog || [];
+  if (!list.length) {
+    const none = document.createElement('p');
+    none.className = 'fav-none';
+    none.textContent = 'No extensions to show. Add a source and press Refresh extension list.';
+    ui.extCatalog.appendChild(none);
+    return;
+  }
+  for (const item of list) {
+    const row = document.createElement('div');
+    row.className = 'ext-row';
+    const info = document.createElement('div');
+    info.className = 'ext-info';
+    const name = document.createElement('div');
+    name.className = 'ext-name';
+    name.textContent = item.version ? item.name + ' ' + item.version : item.name;
+    const desc = document.createElement('div');
+    desc.className = 'ext-desc';
+    desc.textContent = item.description || item.id;
+    info.append(name, desc);
+    const meta = document.createElement('div');
+    meta.className = 'ext-sites';
+    const m = item.matches || [];
+    const sites = m.length ? 'Runs on: ' + (m.length > 3 ? m.slice(0, 3).join(', ') + ' ...' : m.join(', ')) : 'Runs on: all sites';
+    meta.textContent = (item.author ? 'By ' + item.author + ' \u00b7 ' : '') + sites;
+    info.append(meta);
+    row.appendChild(info);
+    if (item.installed) {
+      const tag = document.createElement('span');
+      tag.className = 'ext-tag';
+      tag.textContent = 'Installed';
+      row.appendChild(tag);
+    } else {
+      const button = document.createElement('button');
+      button.className = 'ghost';
+      button.textContent = 'Install';
+      button.addEventListener('click', () => send({ cmd: 'installExtension', id: item.id, zip: item.zip }));
+      row.appendChild(button);
+    }
+    ui.extCatalog.appendChild(row);
   }
 }
 
@@ -925,6 +1026,8 @@ function render() {
   renderSettings();
   renderFavList();
   renderExtensions();
+  renderExtensionSources();
+  renderCatalog();
   renderHistory();
   renderDownloads();
 }
@@ -958,6 +1061,21 @@ ui.settingsDone.addEventListener('click', () => send({ cmd: 'settingsOpen', open
 ui.repoOpen.addEventListener('click', () => send({ cmd: 'openRepo' }));
 ui.extOpen.addEventListener('click', () => send({ cmd: 'openExtensionsFolder' }));
 ui.extReload.addEventListener('click', () => send({ cmd: 'reloadExtensions' }));
+ui.extRefresh.addEventListener('click', () => send({ cmd: 'refreshCatalog' }));
+ui.extSourceForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const url = ui.extSourceInput.value.trim();
+  if (!url) return;
+  ui.extSourceInput.value = '';
+  send({ cmd: 'addExtensionSource', url });
+});
+ui.extZipForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const path = ui.extZipInput.value.trim();
+  if (!path) return;
+  ui.extZipInput.value = '';
+  send({ cmd: 'installExtensionZip', path });
+});
 ui.engDemo.addEventListener('click', () => send({ cmd: 'openEngineDemo' }));
 ui.engTab.addEventListener('click', () => send({ cmd: 'openEngineTab' }));
 ui.exportData.addEventListener('click', () => send({ cmd: 'exportData' }));

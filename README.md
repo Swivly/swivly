@@ -73,6 +73,7 @@ each page forwards the keyboard shortcuts.
 - `backup.json` — written by Export, read by Import
 - `extensions/` — your extension folders
 - `extensions.json` — which extensions are turned off
+- `extension-sources.json` — the catalog source URLs (the Swivly catalog is the default)
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -122,6 +123,41 @@ tabs still use WebView2 and work as before.
 ## Extensions
 
 Extensions are plain folders in `%APPDATA%\Swivly\extensions\`.
+
+**Get extensions (catalog and zip files).** Swivly pulls its extension list
+from the public catalog repo
+[Swivly/swivly-extensions-index](https://github.com/Swivly/swivly-extensions-index).
+In Settings -> Extensions -> Get extensions, press **Install** next to an
+extension. Swivly downloads its zip and unpacks it into the extensions
+folder. You can also:
+
+- Add more catalog sources (any URL that returns the same JSON format).
+- Remove any source, including the default one.
+- Install a zip file from a URL or a path on this computer.
+
+The catalog JSON format is:
+
+```json
+{
+  "name": "Swivly Extensions",
+  "extensions": [
+    {
+      "id": "dark-scrollbars",
+      "name": "Dark scrollbars",
+      "version": "1.0.0",
+      "author": "Swivly",
+      "description": "Makes scrollbars dark on every site.",
+      "matches": ["<all_urls>"],
+      "zip": "zips/dark-scrollbars-1.0.0.zip"
+    }
+  ]
+}
+```
+
+`zip` can be a path in the same repo as the catalog, or a full `http(s)`
+URL. A zip must have a `manifest.json` at the top, or inside one top folder.
+An install replaces the folder with the same id. New tabs use it; restart
+Swivly for tabs that are already open.
 
 **Chrome and Edge extensions (unpacked).** Put an unpacked extension folder
 (one with a Chrome `manifest.json`) in that folder. Swivly reads

@@ -11,7 +11,7 @@ mod engine;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,9 @@ const APP_NAME: &str = "Swivly";
 const CHROME_HEIGHT: f64 = 122.0;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO_URL: &str = "https://github.com/Swivly/swivly";
+// The extension catalog on GitHub. The site and this app pull from it.
+const DEFAULT_EXTENSION_SOURCE: &str =
+    "https://raw.githubusercontent.com/Swivly/swivly-extensions-index/main/extensions.json";
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 
@@ -139,6 +142,40 @@ struct ExtensionInfo {
     description: String,
     matches: Vec<String>,
     enabled: bool,
+}
+
+// One extension in the list shown in Settings. It comes from a catalog source.
+#[derive(Clone, Serialize)]
+struct CatalogItem {
+    id: String,
+    name: String,
+    version: String,
+    author: String,
+    description: String,
+    matches: Vec<String>,
+    zip: String,
+    source: String,
+    installed: bool,
+}
+
+// The JSON file a catalog source returns.
+#[derive(Clone, Deserialize, Default)]
+#[serde(default)]
+struct Catalog {
+    name: String,
+    extensions: Vec<CatalogEntry>,
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(default)]
+struct CatalogEntry {
+    id: String,
+    name: String,
+    version: String,
+    author: String,
+    description: String,
+    matches: Vec<String>,
+    zip: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -362,6 +399,207 @@ fn save_disabled_extensions(disabled: &[String]) {
         dir.join("extensions.json"),
         serde_json::json!({ "disabled": disabled }).to_string(),
     );
+}
+
+// Catalog sources are JSON files that list extensions and their zip files.
+// The file does not exist at first, so the Swivly catalog is the default.
+fn load_extension_sources() -> Vec<String> {
+    let found = fs::read_to_string(data_dir().join("extension-sources.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("sources")?.as_array().cloned());
+    match found {
+        Some(list) => list
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        None => vec![DEFAULT_EXTENSION_SOURCE.to_string()],
+    }
+}
+
+fn save_extension_sources(sources: &[String]) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(
+        dir.join("extension-sources.json"),
+        serde_json::json!({ "sources": sources }).to_string(),
+    );
+}
+
+// Make a zip link in a catalog relative to the catalog URL.
+fn resolve_url(base: &str, rel: &str) -> String {
+    let rel = rel.trim();
+    if is_web_url(rel) {
+        return rel.to_string();
+    }
+    let base = base.split(['?', '#']).next().unwrap_or(base);
+    let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
+    format!("{}/{}", dir, rel.trim_start_matches("./"))
+}
+
+fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("Swivly/", env!("CARGO_PKG_VERSION")))
+        .redirects(5)
+        .build();
+    let resp = agent.get(url).call().map_err(|e| format!("{e}"))?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{e}"))?;
+    Ok(bytes)
+}
+
+// Read every catalog source. Bad sources do not stop the others.
+fn fetch_catalog(sources: &[String]) -> (Vec<CatalogItem>, Vec<String>) {
+    let installed: Vec<String> = scan_extensions().into_iter().map(|e| e.id).collect();
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    for source in sources {
+        let bytes = match http_get(source) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                errors.push(format!("{source}: {err}"));
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let catalog = match serde_json::from_str::<Catalog>(&text) {
+            Ok(catalog) => catalog,
+            Err(err) => {
+                errors.push(format!("{source}: not a valid catalog ({err})"));
+                continue;
+            }
+        };
+        for entry in catalog.extensions {
+            let id = entry.id.trim().to_string();
+            if id.is_empty() || entry.zip.trim().is_empty() {
+                continue;
+            }
+            let zip = resolve_url(source, &entry.zip);
+            items.push(CatalogItem {
+                installed: installed.contains(&id),
+                name: if entry.name.trim().is_empty() { id.clone() } else { entry.name },
+                version: entry.version,
+                author: entry.author,
+                description: entry.description,
+                matches: entry.matches,
+                zip,
+                source: source.clone(),
+                id,
+            });
+        }
+    }
+    (items, errors)
+}
+
+// A folder name that is safe on Windows and on other systems.
+fn safe_folder_id(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches(['-', '.']).to_string();
+    if out.is_empty() { String::from("extension") } else { out }
+}
+
+// Unpack an extension zip into <data>/extensions/<id>/. The zip may keep
+// everything in one top folder. Returns the folder id that was used.
+fn install_extension_zip(bytes: &[u8], fallback_id: &str) -> Result<String, String> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Bad zip file: {e}"))?;
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let file = archive
+            .by_index(i)
+            .map_err(|e| format!("Bad zip file: {e}"))?;
+        names.push(file.name().to_string());
+    }
+    // Find the manifest. Use one at the top, else the one with the fewest folders.
+    let manifest = names
+        .iter()
+        .filter(|n| n.rsplit('/').next() == Some("manifest.json"))
+        .min_by_key(|n| n.matches('/').count())
+        .cloned()
+        .ok_or_else(|| String::from("The zip has no manifest.json."))?;
+    let prefix = manifest
+        .rsplit_once('/')
+        .map(|(dir, _)| format!("{dir}/"))
+        .unwrap_or_default();
+    let mut manifest_text = String::new();
+    archive
+        .by_name(&manifest)
+        .map_err(|e| format!("Bad zip file: {e}"))?
+        .read_to_string(&mut manifest_text)
+        .map_err(|e| format!("Bad zip file: {e}"))?;
+    let manifest: ExtensionManifest = serde_json::from_str(&manifest_text)
+        .map_err(|_| String::from("The manifest.json in the zip is not valid."))?;
+    // Use the given id (a catalog id or a zip file name). If there is none,
+    // use the extension name from the manifest.
+    let mut id = if fallback_id.trim().is_empty() {
+        String::new()
+    } else {
+        safe_folder_id(fallback_id)
+    };
+    if (id.is_empty() || id == "extension") && !manifest.name.trim().is_empty() {
+        id = safe_folder_id(&manifest.name);
+    }
+    if id.is_empty() {
+        id = String::from("extension");
+    }
+    let root = extensions_dir().join(&id);
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).map_err(|e| format!("Could not make the extension folder: {e}"))?;
+    for name in &names {
+        let Some(rel) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rel.is_empty() || rel.ends_with('/') {
+            continue;
+        }
+        // Only simple relative paths: no drive letters, no ".." and no backslash.
+        let mut path = root.clone();
+        let mut ok = true;
+        for part in rel.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') || part.contains('\\') {
+                ok = false;
+                break;
+            }
+            path.push(part);
+        }
+        if !ok {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut file = archive
+            .by_name(name)
+            .map_err(|e| format!("Bad zip file: {e}"))?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|e| format!("Bad zip file: {e}"))?;
+        fs::write(&path, &data)
+            .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    }
+    Ok(id)
+}
+
+// Read a zip from a web URL or from a path on this computer.
+fn read_zip_source(text: &str) -> Result<(Vec<u8>, String), String> {
+    let text = text.trim();
+    if is_web_url(text) {
+        let bytes = http_get(text)?;
+        return Ok((bytes, String::new()));
+    }
+    let path = PathBuf::from(text);
+    let bytes = fs::read(&path).map_err(|e| format!("Could not read {text}: {e}"))?;
+    Ok((bytes, String::new()))
 }
 
 fn scan_extensions() -> Vec<ExtensionInfo> {
@@ -655,6 +893,11 @@ enum Command {
     ToggleExtension { id: String, enabled: bool },
     ReloadExtensions,
     OpenExtensionsFolder,
+    RefreshCatalog,
+    AddExtensionSource { url: String },
+    RemoveExtensionSource { url: String },
+    InstallExtension { id: String, zip: String },
+    InstallExtensionZip { path: String },
     OpenEngineDemo,
     OpenEngineTab,
     HistoryOpen { open: bool },
@@ -683,6 +926,8 @@ enum UserEvent {
     OpenEngine { url: Option<String> },
     EngineLoaded { url: String, result: Result<String, String> },
     DownloadDone(String, Option<String>, bool),
+    CatalogLoaded(Vec<CatalogItem>, Vec<String>),
+    ExtensionInstalled(String, Result<String, String>),
 }
 
 // ---------------------------------------------------------------------------
@@ -707,6 +952,9 @@ struct App {
     settings: Settings,
     bookmarks: Vec<Bookmark>,
     extensions: Vec<ExtensionInfo>,
+    extension_sources: Vec<String>,
+    catalog: Vec<CatalogItem>,
+    extension_message: String,
     engine: Option<EngineWindow>,
     history: Vec<HistoryEntry>,
     history_open: bool,
@@ -821,6 +1069,9 @@ impl App {
             "settings": self.settings,
             "bookmarks": self.bookmarks,
             "extensions": self.extensions,
+            "extensionSources": self.extension_sources,
+            "catalog": self.catalog,
+            "extensionMessage": self.extension_message,
             "history": self.history,
             "historyOpen": self.history_open,
             "downloads": self.downloads,
@@ -1114,12 +1365,22 @@ impl App {
         }
     }
 
+    fn refresh_catalog(&mut self) {
+        let sources = self.extension_sources.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let (items, errors) = fetch_catalog(&sources);
+            let _ = proxy.send_event(UserEvent::CatalogLoaded(items, errors));
+        });
+    }
+
     fn set_settings_open(&mut self, open: bool) {
         self.settings_open = open;
         if open {
             self.history_open = false;
             self.downloads_open = false;
             self.menu_open = false;
+            self.refresh_catalog();
         }
         self.layout();
         self.focus_active();
@@ -1244,6 +1505,56 @@ impl App {
                 self.broadcast();
             }
             Command::OpenExtensionsFolder => open_folder(&extensions_dir()),
+            Command::RefreshCatalog => {
+                self.extension_message = String::from("Loading extension list...");
+                self.broadcast();
+                self.refresh_catalog();
+            }
+            Command::AddExtensionSource { url } => {
+                let url = url.trim().to_string();
+                if is_web_url(&url) && !self.extension_sources.contains(&url) {
+                    self.extension_sources.push(url);
+                    save_extension_sources(&self.extension_sources);
+                    self.extension_message = String::from("Loading extension list...");
+                    self.broadcast();
+                    self.refresh_catalog();
+                }
+            }
+            Command::RemoveExtensionSource { url } => {
+                self.extension_sources.retain(|s| s != &url);
+                save_extension_sources(&self.extension_sources);
+                self.extension_message = String::from("Loading extension list...");
+                self.broadcast();
+                self.refresh_catalog();
+            }
+            Command::InstallExtension { id, zip } => {
+                if !is_web_url(&zip) {
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                let name = if id.trim().is_empty() { String::from("extension") } else { id };
+                self.extension_message = format!("Installing {name}...");
+                self.broadcast();
+                std::thread::spawn(move || {
+                    let result = http_get(&zip).and_then(|bytes| install_extension_zip(&bytes, &name));
+                    let _ = proxy.send_event(UserEvent::ExtensionInstalled(name, result));
+                });
+            }
+            Command::InstallExtensionZip { path } => {
+                let path = path.trim().to_string();
+                if path.is_empty() {
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                let label = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+                self.extension_message = format!("Installing {label}...");
+                self.broadcast();
+                std::thread::spawn(move || {
+                    let result = read_zip_source(&path)
+                        .and_then(|(bytes, id)| install_extension_zip(&bytes, &id));
+                    let _ = proxy.send_event(UserEvent::ExtensionInstalled(label, result));
+                });
+            }
             Command::OpenEngineDemo => {
                 let _ = self.proxy.send_event(UserEvent::OpenEngine { url: None });
             }
@@ -1467,6 +1778,37 @@ impl App {
                     self.downloads.truncate(50);
                 }
                 save_downloads(&self.downloads);
+                self.broadcast();
+            }
+            UserEvent::CatalogLoaded(items, errors) => {
+                self.catalog = items;
+                self.extension_message = if errors.is_empty() {
+                    if self.catalog.is_empty() {
+                        if self.extension_sources.is_empty() {
+                            String::from("No extension sources yet. Add a source URL below.")
+                        } else {
+                            String::from("No extensions found in your sources.")
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    format!("Could not load: {}", errors.join("; "))
+                };
+                self.broadcast();
+            }
+            UserEvent::ExtensionInstalled(label, result) => {
+                self.extension_message = match result {
+                    Ok(id) => format!(
+                        "Installed {id}. New tabs use it. Restart Swivly to load it in tabs that are already open."
+                    ),
+                    Err(err) => format!("Could not install {label}: {err}"),
+                };
+                self.extensions = scan_extensions();
+                let installed: Vec<String> = self.extensions.iter().map(|e| e.id.clone()).collect();
+                for item in &mut self.catalog {
+                    item.installed = installed.contains(&item.id);
+                }
                 self.broadcast();
             }
             UserEvent::EngineLoaded { url, result } => {
@@ -1741,6 +2083,9 @@ fn main() -> wry::Result<()> {
         settings,
         bookmarks: load_bookmarks(),
         extensions: scan_extensions(),
+        extension_sources: load_extension_sources(),
+        catalog: Vec::new(),
+        extension_message: String::new(),
         engine: None,
         history: load_history(),
         history_open: false,
@@ -1765,6 +2110,8 @@ fn main() -> wry::Result<()> {
             app.select_tab(last);
         }
     }
+
+    app.refresh_catalog();
 
     // "swivly --engine" opens the own-engine window at start. An optional
     // http or https URL after it loads that page instead of the demo.
