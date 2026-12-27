@@ -15,9 +15,14 @@ use the same renderer as other apps on your machine.
 - Find on page bar (Ctrl+F): Enter for the next match, Shift+Enter for the
   one before, Esc to close
 - Reopen a closed tab (Ctrl+Shift+T)
+- Reorder tabs by dragging them in the tab strip
+- Command bar (Ctrl+K): jump to a tab, search history and favorites, run
+  actions, or type a new address
 - Zoom per site (Ctrl+= bigger, Ctrl+- smaller, Ctrl+0 reset). The zoom is
   kept for each site.
 - Export and import your settings and favorites (Settings -> Backup)
+- Swivly account: sign up, log in, and sync favorites, settings, extension
+  sources, and site zoom between computers (Settings -> Account)
 - The session also saves when you open a page, so a crash keeps your tabs
 - Address bar with a padlock icon, a favorites star, and search
 - Favorites bar under the toolbar, and favorite tiles on the new tab page
@@ -31,7 +36,8 @@ use the same renderer as other apps on your machine.
 
 Shortcuts: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Shift+T` reopen tab,
 `Ctrl+L` address bar, `Ctrl+R` reload, `Ctrl+D` favorite, `Ctrl+Tab` next
-tab, `Ctrl+F` find, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+,` settings.
+tab, `Ctrl+F` find, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+K` command
+bar, `Ctrl+,` settings.
 Zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0`. Shortcuts work while you type in a
 page or in a frame inside it. The built-in PDF viewer page does not pass
 keys to Swivly, so click the toolbar or another tab to use them there.
@@ -74,6 +80,8 @@ each page forwards the keyboard shortcuts.
 - `extensions/` — your extension folders
 - `extensions.json` — which extensions are turned off
 - `extension-sources.json` — the catalog source URLs (the Swivly catalog is the default)
+- `account.json` — your account server, email, session token, and last sync time
+  (your password is never saved)
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -204,6 +212,26 @@ the folder instead.
   already open.
 - An extension can read and change every page you open. Only add ones you
   trust.
+
+## Account and sync
+
+The account service lives in the private repo
+[Swivly/swivly-site](https://github.com/Swivly/swivly-site). It is a static
+site plus small Vercel functions in `api/`. Sign up page: `/account/`.
+Data is stored in Upstash Redis (free plan). The README in that repo has
+the deploy steps and the API list.
+
+In Swivly, open Settings -> Account. Enter the account server address (the
+Vercel URL, for example `https://swivly-site.vercel.app`), then sign up or
+log in with email and password. Press **Sync now**:
+
+- On a computer that has never synced, Sync now loads your saved data when
+  the account has some. Otherwise it sends your local data.
+- After that, Sync now sends local changes. If this computer has no changes
+  and the account is newer, it loads the account data instead.
+- The password is sent to the account server to make a session token, and
+  is not saved on the computer. `account.json` holds the token.
+- Synced data: settings, favorites, extension sources, and site zoom.
 
 ## New tab background
 

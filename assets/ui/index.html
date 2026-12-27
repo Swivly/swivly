@@ -176,8 +176,8 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 .field { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--border); }
 .field:last-child { border-bottom: 0; }
 .field label { font-size: 13.5px; }
-.field select, .field input[type='text'] { width: 220px; height: 32px; padding: 0 9px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; font: inherit; font-size: 13px; outline: none; }
-.field select:focus, .field input[type='text']:focus { border-color: var(--accent); }
+.field select, .field input[type='text'], .field input[type='password'] { width: 220px; height: 32px; padding: 0 9px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; font: inherit; font-size: 13px; outline: none; }
+.field select:focus, .field input[type='text']:focus, .field input[type='password']:focus { border-color: var(--accent); }
 .field input[type='color'] { width: 42px; height: 28px; padding: 2px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px; cursor: default; }
 .field input[type='checkbox'] { width: 16px; height: 16px; accent-color: var(--accent); }
 .field input[type='range'] { width: 140px; accent-color: var(--accent); }
@@ -198,7 +198,8 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 .ext-info { flex: 1 1 auto; min-width: 0; }
 .ext-name { font-size: 13.5px; font-weight: 600; }
 .ext-desc { font-size: 12px; color: var(--muted); }
-.ext-actions { display: flex; gap: 8px; margin-top: 10px; }
+.ext-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+button:disabled { opacity: 0.45; }
 .ext-form { display: flex; gap: 8px; margin-top: 8px; }
 .ext-form input { flex: 1 1 auto; min-width: 0; height: 30px; padding: 0 9px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; font: inherit; font-size: 12.5px; outline: none; }
 .ext-form input:focus { border-color: var(--accent); }
@@ -226,6 +227,22 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 .page-search:focus { border-color: var(--accent); }
 .fav-row { cursor: default; }
 .ext-sites { font-size: 11.5px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+
+/* Command bar (Ctrl+K) */
+#cmdbar { position: fixed; z-index: 70; top: 128px; left: 50%; transform: translateX(-50%); width: min(620px, calc(100vw - 32px)); padding: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45); }
+#cmd-input { width: 100%; height: 38px; padding: 0 12px; background: var(--input); color: var(--text); border: 1px solid var(--border); border-radius: 7px; font: inherit; font-size: 14px; outline: none; user-select: text; }
+#cmd-input:focus { border-color: var(--accent); }
+#cmd-input::placeholder { color: var(--muted); }
+.cmd-list { max-height: 320px; overflow-y: auto; margin-top: 6px; }
+.cmd-item { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 6px; cursor: default; }
+.cmd-item.sel { background: var(--hover); }
+.cmd-kind { flex: none; min-width: 58px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+.cmd-label { flex: 1 1 auto; min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cmd-sub { flex: 0 1 42%; min-width: 0; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+
+/* Tab drag to reorder */
+.tab.dragging { opacity: 0.45; }
+.tab.drag-over { box-shadow: inset 2px 0 0 var(--accent); }
 </style>
 </head>
 <body data-theme="graphite">
@@ -284,6 +301,11 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 </div>
 
 <div id="tab-menu" class="hidden"></div>
+
+<div id="cmdbar" class="hidden" role="dialog" aria-label="Command bar">
+  <input id="cmd-input" type="text" placeholder="Search tabs, history, favorites, or type a URL" spellcheck="false" aria-label="Command bar" autocomplete="off">
+  <div id="cmd-list" class="cmd-list"></div>
+</div>
 
 <main id="view-area">
   <section id="newtab" class="page hidden">
@@ -403,6 +425,30 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
           <button id="eng-tab" class="ghost">Open this tab in the engine</button>
         </div>
 
+        <h3>Account</h3>
+        <p class="fav-none">Make a free Swivly account to sync favorites, settings, extension sources, and site zoom between computers. The password is not saved on this computer.</p>
+        <div id="acct-state" class="fav-none"></div>
+        <div class="field">
+          <label for="acct-server">Account server</label>
+          <input id="acct-server" type="text" placeholder="https://swivly-site.vercel.app" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="acct-email">Email</label>
+          <input id="acct-email" type="text" placeholder="you@example.com" spellcheck="false" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="acct-password">Password</label>
+          <input id="acct-password" type="password" placeholder="At least 8 characters" autocomplete="off">
+        </div>
+        <div class="ext-actions">
+          <button id="acct-signup" class="primary">Sign up</button>
+          <button id="acct-login" class="ghost">Log in</button>
+          <button id="acct-sync" class="ghost">Sync now</button>
+          <button id="acct-logout" class="ghost">Log out</button>
+          <button id="acct-open" class="ghost">Open account page</button>
+        </div>
+        <p id="acct-msg" class="fav-none"></p>
+
         <h3>Backup</h3>
         <p class="fav-none">Export saves your settings and favorites to backup.json in the Swivly data folder. Import loads that file again.</p>
         <div class="ext-actions">
@@ -479,6 +525,9 @@ const ui = {
   customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
   background: $('set-background'), extList: $('ext-list'), extOpen: $('ext-open'), extReload: $('ext-reload'),
+  acctState: $('acct-state'), acctServer: $('acct-server'), acctEmail: $('acct-email'), acctPassword: $('acct-password'),
+  acctSignup: $('acct-signup'), acctLogin: $('acct-login'), acctSync: $('acct-sync'), acctLogout: $('acct-logout'), acctOpen: $('acct-open'), acctMsg: $('acct-msg'),
+  cmdbar: $('cmdbar'), cmdInput: $('cmd-input'), cmdList: $('cmd-list'),
   extSources: $('ext-sources'), extSourceForm: $('ext-source-form'), extSourceInput: $('ext-source-input'),
   extZipForm: $('ext-zip-form'), extZipInput: $('ext-zip-input'), extCatalog: $('ext-catalog'), extMsg: $('ext-msg'), extRefresh: $('ext-refresh'),
   engDemo: $('eng-demo'), engTab: $('eng-tab'),
@@ -502,16 +551,28 @@ function activeTab() {
 }
 
 let findWasOpen = false;
+let cmdWasOpen = false;
 
 window.__swivlyState = (next) => {
   const findOpened = !!next.findOpen && !findWasOpen;
   findWasOpen = !!next.findOpen;
+  const cmdOpened = !!next.commandOpen && !cmdWasOpen;
+  cmdWasOpen = !!next.commandOpen;
   state = next;
   render();
   if (findOpened) {
     setTimeout(() => {
       ui.findInput.focus();
       ui.findInput.select();
+    }, 0);
+  }
+  if (cmdOpened) {
+    ui.cmdInput.value = '';
+    cmdIndex = 0;
+    renderCommandList();
+    setTimeout(() => {
+      ui.cmdInput.focus();
+      ui.cmdInput.select();
     }, 0);
   }
 };
@@ -572,6 +633,8 @@ function updateGreeting() {
   ui.greeting.textContent = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
 }
 
+let dragTabId = null;
+
 function renderTabs() {
   ui.tabs.textContent = '';
   for (const tab of state.tabs) {
@@ -595,7 +658,36 @@ function renderTabs() {
       send({ cmd: 'closeTab', id: tab.id });
     });
 
+    close.draggable = false;
     node.append(icon, title, close);
+    node.draggable = true;
+    node.addEventListener('dragstart', (event) => {
+      dragTabId = tab.id;
+      node.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', String(tab.id));
+      }
+    });
+    node.addEventListener('dragend', () => {
+      dragTabId = null;
+      node.classList.remove('dragging');
+      for (const el of ui.tabs.querySelectorAll('.drag-over')) el.classList.remove('drag-over');
+    });
+    node.addEventListener('dragover', (event) => {
+      if (dragTabId === null || dragTabId === tab.id) return;
+      event.preventDefault();
+      node.classList.add('drag-over');
+    });
+    node.addEventListener('dragleave', () => node.classList.remove('drag-over'));
+    node.addEventListener('drop', (event) => {
+      event.preventDefault();
+      if (dragTabId === null || dragTabId === tab.id) return;
+      const rect = node.getBoundingClientRect();
+      const after = event.clientX > rect.left + rect.width / 2;
+      send({ cmd: 'moveTab', id: dragTabId, target: tab.id, after });
+      dragTabId = null;
+    });
     node.addEventListener('click', () => send({ cmd: 'activateTab', id: tab.id }));
     node.addEventListener('auxclick', (event) => {
       if (event.button === 1) {
@@ -817,6 +909,113 @@ function renderCatalog() {
   }
 }
 
+function renderAccount() {
+  const a = state.account || {};
+  ui.acctMsg.textContent = state.accountMessage || '';
+  if (a.signedIn) {
+    const when = a.lastSync ? ' \u00b7 Last sync: ' + formatTime(a.lastSync / 1000) : '';
+    ui.acctState.textContent = 'Signed in as ' + (a.email || '') + when;
+  } else {
+    ui.acctState.textContent = 'Not signed in.';
+  }
+  if (document.activeElement !== ui.acctServer && !ui.acctServer.value && a.server) {
+    ui.acctServer.value = a.server;
+  }
+  if (document.activeElement !== ui.acctEmail && !ui.acctEmail.value && a.signedIn && a.email) {
+    ui.acctEmail.value = a.email;
+  }
+  ui.acctLogout.disabled = !a.signedIn;
+  ui.acctSync.disabled = !a.signedIn;
+}
+
+let cmdIndex = 0;
+let cmdItems = [];
+
+function buildCommandItems(query) {
+  const q = query.trim().toLowerCase();
+  const items = [];
+  const actions = [
+    ['New tab', 'Ctrl+T', () => send({ cmd: 'newTab' })],
+    ['Settings', 'Ctrl+,', () => send({ cmd: 'settingsOpen', open: true })],
+    ['History', 'Ctrl+H', () => send({ cmd: 'historyOpen', open: true })],
+    ['Downloads', 'Ctrl+J', () => send({ cmd: 'downloadsOpen', open: true })],
+    ['Find on page', 'Ctrl+F', () => send({ cmd: 'findOpen', open: true })],
+    ['Toggle favorite', 'Ctrl+D', () => send({ cmd: 'toggleBookmark' })],
+    ['Reload page', 'Ctrl+R', () => send({ cmd: 'reload' })],
+    ['Open extensions folder', '', () => send({ cmd: 'openExtensionsFolder' })],
+    ['Sync account', '', () => { send({ cmd: 'settingsOpen', open: true }); send({ cmd: 'commandOpen', open: false }); send({ cmd: 'accountSync' }); }],
+  ];
+  if (q) {
+    items.push({
+      kind: 'Search',
+      label: query.trim(),
+      sub: 'Open in this tab',
+      action: () => { send({ cmd: 'navigate', text: query.trim() }); send({ cmd: 'focusContent' }); },
+    });
+  }
+  for (const tab of state.tabs || []) {
+    const title = tab.title || 'New Tab';
+    const url = tab.url || '';
+    if (q && !title.toLowerCase().includes(q) && !url.toLowerCase().includes(q)) continue;
+    if (!q && tab.id === state.activeId) continue;
+    items.push({ kind: 'Tab', label: title, sub: url, action: () => { send({ cmd: 'activateTab', id: tab.id }); send({ cmd: 'focusContent' }); } });
+  }
+  if (q) {
+    for (const mark of state.bookmarks || []) {
+      if (!(mark.title || '').toLowerCase().includes(q) && !mark.url.toLowerCase().includes(q)) continue;
+      items.push({ kind: 'Favorite', label: mark.title || hostOf(mark.url), sub: mark.url, action: () => { send({ cmd: 'navigate', text: mark.url }); send({ cmd: 'focusContent' }); } });
+    }
+    let historyCount = 0;
+    for (const item of state.history || []) {
+      if (!(item.title || '').toLowerCase().includes(q) && !item.url.toLowerCase().includes(q)) continue;
+      items.push({ kind: 'History', label: item.title || hostOf(item.url), sub: item.url, action: () => { send({ cmd: 'navigate', text: item.url }); send({ cmd: 'focusContent' }); } });
+      historyCount += 1;
+      if (historyCount >= 6) break;
+    }
+  }
+  for (const [label, sub, action] of actions) {
+    if (q && !label.toLowerCase().includes(q)) continue;
+    items.push({ kind: 'Action', label, sub, action });
+  }
+  return items.slice(0, 14);
+}
+
+function renderCommandList() {
+  ui.cmdList.textContent = '';
+  cmdItems = buildCommandItems(ui.cmdInput.value);
+  if (cmdIndex >= cmdItems.length) cmdIndex = 0;
+  cmdItems.forEach((item, index) => {
+    const row = document.createElement('div');
+    row.className = 'cmd-item' + (index === cmdIndex ? ' sel' : '');
+    const kind = document.createElement('span');
+    kind.className = 'cmd-kind';
+    kind.textContent = item.kind;
+    const label = document.createElement('span');
+    label.className = 'cmd-label';
+    label.textContent = item.label;
+    const sub = document.createElement('span');
+    sub.className = 'cmd-sub';
+    sub.textContent = item.sub || '';
+    row.append(kind, label, sub);
+    row.addEventListener('mouseenter', () => setCmdIndex(index));
+    row.addEventListener('click', () => runCommandAction(item.action));
+    ui.cmdList.appendChild(row);
+  });
+}
+
+function setCmdIndex(next) {
+  if (!cmdItems.length) return;
+  cmdIndex = (next + cmdItems.length) % cmdItems.length;
+  Array.from(ui.cmdList.children).forEach((el, i) => el.classList.toggle('sel', i === cmdIndex));
+  const selected = ui.cmdList.children[cmdIndex];
+  if (selected && selected.scrollIntoView) selected.scrollIntoView({ block: 'nearest' });
+}
+
+function runCommandAction(action) {
+  send({ cmd: 'commandOpen', open: false });
+  action();
+}
+
 function renderFavList() {
   ui.favList.textContent = '';
   if (!state.bookmarks.length) {
@@ -853,7 +1052,7 @@ function renderPages() {
   const showSettings = !!state.settingsOpen;
   const showHistory = !!state.historyOpen;
   const showDownloads = !!state.downloadsOpen;
-  const overlay = showSettings || showHistory || showDownloads || !!state.menuOpen;
+  const overlay = showSettings || showHistory || showDownloads || !!state.menuOpen || !!state.commandOpen;
   const showNewtab = !overlay && !!tab && !tab.url;
   ui.settings.classList.toggle('hidden', !showSettings);
   ui.history.classList.toggle('hidden', !showHistory);
@@ -861,10 +1060,11 @@ function renderPages() {
   ui.newtab.classList.toggle('hidden', !showNewtab);
   ui.findStrip.classList.toggle('hidden', !state.findOpen);
   ui.tabMenu.classList.toggle('hidden', !state.menuOpen);
+  ui.cmdbar.classList.toggle('hidden', !state.commandOpen);
   if (showNewtab && shownTabId !== tab.id) {
     shownTabId = tab.id;
     setTimeout(() => {
-      if (state && !state.settingsOpen && !state.historyOpen && !state.downloadsOpen && !state.menuOpen && activeTab() === tab) ui.newtabInput.focus();
+      if (state && !state.settingsOpen && !state.historyOpen && !state.downloadsOpen && !state.menuOpen && !state.commandOpen && activeTab() === tab) ui.newtabInput.focus();
     }, 0);
   }
   if (!showNewtab) shownTabId = null;
@@ -1028,6 +1228,7 @@ function render() {
   renderExtensions();
   renderExtensionSources();
   renderCatalog();
+  renderAccount();
   renderHistory();
   renderDownloads();
 }
@@ -1076,6 +1277,36 @@ ui.extZipForm.addEventListener('submit', (event) => {
   ui.extZipInput.value = '';
   send({ cmd: 'installExtensionZip', path });
 });
+function sendAccountAuth(mode) {
+  const server = ui.acctServer.value.trim();
+  const email = ui.acctEmail.value.trim();
+  const password = ui.acctPassword.value;
+  ui.acctPassword.value = '';
+  send({ cmd: 'accountAuth', mode, server, email, password });
+}
+ui.acctSignup.addEventListener('click', () => sendAccountAuth('signup'));
+ui.acctLogin.addEventListener('click', () => sendAccountAuth('login'));
+ui.acctSync.addEventListener('click', () => send({ cmd: 'accountSync' }));
+ui.acctLogout.addEventListener('click', () => send({ cmd: 'accountLogOut' }));
+ui.acctOpen.addEventListener('click', () => send({ cmd: 'openAccountPage', server: ui.acctServer.value.trim() }));
+ui.cmdInput.addEventListener('input', () => { cmdIndex = 0; renderCommandList(); });
+ui.cmdInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    send({ cmd: 'commandOpen', open: false });
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    setCmdIndex(cmdIndex + 1);
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    setCmdIndex(cmdIndex - 1);
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    const item = cmdItems[cmdIndex];
+    if (item) runCommandAction(item.action);
+  }
+});
 ui.engDemo.addEventListener('click', () => send({ cmd: 'openEngineDemo' }));
 ui.engTab.addEventListener('click', () => send({ cmd: 'openEngineTab' }));
 ui.exportData.addEventListener('click', () => send({ cmd: 'exportData' }));
@@ -1112,6 +1343,7 @@ ui.findInput.addEventListener('keydown', (event) => {
 });
 document.addEventListener('mousedown', (event) => {
   if (state && state.menuOpen && !ui.tabMenu.contains(event.target)) send({ cmd: 'menuOpen', open: false });
+  if (state && state.commandOpen && !ui.cmdbar.contains(event.target)) send({ cmd: 'commandOpen', open: false });
 });
 
 ui.addressForm.addEventListener('submit', (event) => {
@@ -1161,7 +1393,9 @@ window.addEventListener('keydown', (event) => {
   if (!state) return;
   const mod = event.ctrlKey || event.metaKey;
   if (event.key === 'Escape') {
-    if (state.menuOpen) {
+    if (state.commandOpen) {
+      send({ cmd: 'commandOpen', open: false });
+    } else if (state.menuOpen) {
       send({ cmd: 'menuOpen', open: false });
     } else if (state.findOpen) {
       closeFind();
@@ -1216,6 +1450,9 @@ window.addEventListener('keydown', (event) => {
   } else if (key === 'd') {
     event.preventDefault();
     send({ cmd: 'toggleBookmark' });
+  } else if (key === 'k') {
+    event.preventDefault();
+    send({ cmd: 'commandOpen', open: !state.commandOpen });
   } else if (key === 'tab') {
     event.preventDefault();
     send({ cmd: event.shiftKey ? 'prevTab' : 'nextTab' });

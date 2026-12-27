@@ -37,6 +37,8 @@ const REPO_URL: &str = "https://github.com/Swivly/swivly";
 // The extension catalog on GitHub. The site and this app pull from it.
 const DEFAULT_EXTENSION_SOURCE: &str =
     "https://raw.githubusercontent.com/Swivly/swivly-extensions-index/main/extensions.json";
+// Where the Swivly account site is hosted by default. Change it in Settings.
+const DEFAULT_ACCOUNT_SERVER: &str = "https://swivly-site.vercel.app";
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 
@@ -83,6 +85,7 @@ const SHORTCUT_SCRIPT: &str = r#"
     else if (k === '=' || k === '+') msg = { cmd: 'zoom', dir: 1 };
     else if (k === '-') msg = { cmd: 'zoom', dir: -1 };
     else if (k === '0') msg = { cmd: 'zoom', dir: 0 };
+    else if (k === 'k') msg = { cmd: 'commandOpen', open: true };
     else if (k === 'tab') msg = e.shiftKey ? { cmd: 'prevTab' } : { cmd: 'nextTab' };
     if (msg) {
       e.preventDefault();
@@ -191,6 +194,54 @@ struct DownloadEntry {
     path: String,
     ok: bool,
     time: u64,
+}
+
+// The signed-in Swivly account. The password is never saved here, only the
+// session token the account site returns.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Account {
+    server: String,
+    email: String,
+    token: String,
+    last_sync: u64,
+    last_hash: String,
+}
+
+impl Default for Account {
+    fn default() -> Self {
+        Self {
+            server: DEFAULT_ACCOUNT_SERVER.to_string(),
+            email: String::new(),
+            token: String::new(),
+            last_sync: 0,
+            last_hash: String::new(),
+        }
+    }
+}
+
+// The part of the browser data that goes to the account.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct SyncData {
+    settings: Option<Settings>,
+    bookmarks: Option<Vec<Bookmark>>,
+    extension_sources: Option<Vec<String>>,
+    zoom: Option<HashMap<String, f64>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum SyncDecision {
+    UpToDate,
+    Pull,
+    Push,
+}
+
+#[derive(Debug)]
+enum SyncOutcome {
+    UpToDate,
+    Pulled(Value, u64),
+    Pushed(u64),
 }
 
 // One manifest format covers our own simple layout (js/css/runAt at top level)
@@ -602,6 +653,123 @@ fn read_zip_source(text: &str) -> Result<(Vec<u8>, String), String> {
     Ok((bytes, String::new()))
 }
 
+// ---------------------------------------------------------------------------
+// Account: sign up, log in, and sync data with the Swivly account site.
+// ---------------------------------------------------------------------------
+
+fn load_account() -> Account {
+    fs::read_to_string(data_dir().join("account.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_account(account: &Account) {
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(account) {
+        let _ = fs::write(dir.join("account.json"), text);
+    }
+}
+
+fn api_url(server: &str, path: &str) -> String {
+    format!("{}/{path}", server.trim().trim_end_matches('/'))
+}
+
+// Send a JSON request to the account API. Errors carry the API's plain message.
+fn api_request(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("Swivly/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let mut req = agent.request(method, url);
+    if let Some(token) = token {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    let result = match body {
+        Some(value) => req.set("Content-Type", "application/json").send_json(value),
+        None => req.call(),
+    };
+    match result {
+        Ok(resp) => resp
+            .into_json::<Value>()
+            .map_err(|e| format!("Bad reply from the account server: {e}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|m| m.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| format!("Account server error {code}"));
+            Err(message)
+        }
+        Err(err) => Err(format!("Could not reach the account server: {err}")),
+    }
+}
+
+// A small stable hash so local data can be compared with what was last synced.
+fn hash_text(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for byte in text.bytes() {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+// Pull when this device has never synced and the account has data, or when the
+// account is newer and this device has no local changes. Else push.
+fn sync_decision(
+    last_hash: &str,
+    local_hash: &str,
+    has_server_data: bool,
+    server_updated: u64,
+    last_sync: u64,
+) -> SyncDecision {
+    let local_dirty = last_hash != local_hash;
+    if last_hash.is_empty() && has_server_data {
+        return SyncDecision::Pull;
+    }
+    if local_dirty || !has_server_data {
+        return SyncDecision::Push;
+    }
+    if server_updated > last_sync {
+        return SyncDecision::Pull;
+    }
+    SyncDecision::UpToDate
+}
+
+fn sync_now(account: &Account, snapshot: &Value, local_hash: &str) -> Result<SyncOutcome, String> {
+    let url = api_url(&account.server, "api/sync");
+    let reply = api_request("GET", &url, Some(&account.token), None)?;
+    let server_data = reply.get("data").cloned().unwrap_or(Value::Null);
+    let server_updated = reply.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+    let has_server_data = server_data.is_object();
+    match sync_decision(
+        &account.last_hash,
+        local_hash,
+        has_server_data,
+        server_updated,
+        account.last_sync,
+    ) {
+        SyncDecision::UpToDate => Ok(SyncOutcome::UpToDate),
+        SyncDecision::Pull => Ok(SyncOutcome::Pulled(server_data, server_updated)),
+        SyncDecision::Push => {
+            let body = serde_json::json!({ "data": snapshot });
+            let saved = api_request("PUT", &url, Some(&account.token), Some(body))?;
+            let updated = saved
+                .get("updatedAt")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(now_secs);
+            Ok(SyncOutcome::Pushed(updated))
+        }
+    }
+}
+
 fn scan_extensions() -> Vec<ExtensionInfo> {
     let disabled = disabled_extension_ids();
     let mut list = Vec::new();
@@ -915,6 +1083,12 @@ enum Command {
     MenuOpen { open: bool },
     ExportData,
     ImportData,
+    AccountAuth { mode: String, server: String, email: String, password: String },
+    AccountLogOut,
+    AccountSync,
+    OpenAccountPage { server: String },
+    CommandOpen { open: bool },
+    MoveTab { id: u32, target: u32, after: bool },
 }
 
 enum UserEvent {
@@ -928,6 +1102,8 @@ enum UserEvent {
     DownloadDone(String, Option<String>, bool),
     CatalogLoaded(Vec<CatalogItem>, Vec<String>),
     ExtensionInstalled(String, Result<String, String>),
+    AccountAuthed(Result<(String, String, String), String>),
+    AccountSynced(Result<SyncOutcome, String>, String),
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +1131,9 @@ struct App {
     extension_sources: Vec<String>,
     catalog: Vec<CatalogItem>,
     extension_message: String,
+    account: Account,
+    account_message: String,
+    command_open: bool,
     engine: Option<EngineWindow>,
     history: Vec<HistoryEntry>,
     history_open: bool,
@@ -991,7 +1170,11 @@ impl App {
     }
 
     fn page_visible(&self) -> bool {
-        !self.settings_open && !self.history_open && !self.downloads_open && !self.menu_open
+        !self.settings_open
+            && !self.history_open
+            && !self.downloads_open
+            && !self.menu_open
+            && !self.command_open
     }
 
     fn full_bounds(&self) -> Rect {
@@ -1072,6 +1255,14 @@ impl App {
             "extensionSources": self.extension_sources,
             "catalog": self.catalog,
             "extensionMessage": self.extension_message,
+            "account": {
+                "server": self.account.server,
+                "email": self.account.email,
+                "signedIn": !self.account.token.is_empty(),
+                "lastSync": self.account.last_sync,
+            },
+            "accountMessage": self.account_message,
+            "commandOpen": self.command_open,
             "history": self.history,
             "historyOpen": self.history_open,
             "downloads": self.downloads,
@@ -1374,12 +1565,47 @@ impl App {
         });
     }
 
+    // The data that goes to the account, as one JSON value.
+    fn sync_snapshot(&self) -> Value {
+        serde_json::json!({
+            "settings": self.settings,
+            "bookmarks": self.bookmarks,
+            "extensionSources": self.extension_sources,
+            "zoom": self.zoom,
+        })
+    }
+
+    // Load account data onto this computer.
+    fn apply_sync_data(&mut self, data: &Value) {
+        let Ok(parsed) = serde_json::from_value::<SyncData>(data.clone()) else {
+            return;
+        };
+        if let Some(settings) = parsed.settings {
+            self.settings = settings;
+            save_settings(&self.settings);
+        }
+        if let Some(bookmarks) = parsed.bookmarks {
+            self.bookmarks = bookmarks;
+            save_bookmarks(&self.bookmarks);
+        }
+        if let Some(sources) = parsed.extension_sources {
+            self.extension_sources = sources.iter().filter(|s| is_web_url(s)).cloned().collect();
+            save_extension_sources(&self.extension_sources);
+            self.refresh_catalog();
+        }
+        if let Some(zoom) = parsed.zoom {
+            self.zoom = zoom;
+            save_zoom(&self.zoom);
+        }
+    }
+
     fn set_settings_open(&mut self, open: bool) {
         self.settings_open = open;
         if open {
             self.history_open = false;
             self.downloads_open = false;
             self.menu_open = false;
+            self.command_open = false;
             self.refresh_catalog();
         }
         self.layout();
@@ -1402,6 +1628,7 @@ impl App {
                 self.downloads_open = false;
             }
             self.menu_open = false;
+            self.command_open = false;
         }
         self.layout();
         self.focus_active();
@@ -1714,6 +1941,118 @@ impl App {
                 }
                 self.broadcast();
             }
+            Command::AccountAuth { mode, server, email, password } => {
+                let server = server.trim().trim_end_matches('/').to_string();
+                if !is_web_url(&server) {
+                    self.account_message = String::from("Enter the account server URL first.");
+                    self.broadcast();
+                    return;
+                }
+                let signup = mode == "signup";
+                let path = if signup { "api/signup" } else { "api/login" };
+                self.account_message = if signup {
+                    String::from("Making your account...")
+                } else {
+                    String::from("Logging in...")
+                };
+                self.broadcast();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = api_request(
+                        "POST",
+                        &api_url(&server, path),
+                        None,
+                        Some(serde_json::json!({ "email": email, "password": password })),
+                    )
+                    .and_then(|value| {
+                        let token = value
+                            .get("token")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let saved_email = value
+                            .get("email")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&email)
+                            .to_string();
+                        if token.is_empty() {
+                            return Err(String::from("The account server did not return a token."));
+                        }
+                        Ok((server, saved_email, token))
+                    });
+                    let _ = proxy.send_event(UserEvent::AccountAuthed(result));
+                });
+            }
+            Command::AccountLogOut => {
+                let token = self.account.token.clone();
+                let server = self.account.server.clone();
+                self.account.token.clear();
+                self.account.email.clear();
+                self.account.last_sync = 0;
+                self.account.last_hash.clear();
+                save_account(&self.account);
+                self.account_message = String::from("Logged out.");
+                if !token.is_empty() && is_web_url(&server) {
+                    std::thread::spawn(move || {
+                        let _ = api_request("POST", &api_url(&server, "api/logout"), Some(&token), None);
+                    });
+                }
+                self.broadcast();
+            }
+            Command::AccountSync => {
+                if self.account.token.is_empty() {
+                    self.account_message = String::from("Log in first.");
+                    self.broadcast();
+                    return;
+                }
+                let snapshot = self.sync_snapshot();
+                let local_hash = hash_text(&snapshot.to_string());
+                let account = self.account.clone();
+                self.account_message = String::from("Syncing...");
+                self.broadcast();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = sync_now(&account, &snapshot, &local_hash);
+                    let _ = proxy.send_event(UserEvent::AccountSynced(result, local_hash));
+                });
+            }
+            Command::OpenAccountPage { server } => {
+                let server = server.trim().trim_end_matches('/');
+                if is_web_url(server) {
+                    self.create_tab(Some(format!("{server}/account/")), true);
+                }
+            }
+            Command::CommandOpen { open } => {
+                self.command_open = open;
+                if open {
+                    self.menu_open = false;
+                }
+                self.layout();
+                if open {
+                    let _ = self.ui.focus();
+                } else {
+                    self.focus_active();
+                }
+                self.broadcast();
+            }
+            Command::MoveTab { id, target, after } => {
+                let Some(from) = self.tabs.iter().position(|t| t.id == id) else {
+                    return;
+                };
+                if id == target {
+                    return;
+                }
+                let tab = self.tabs.remove(from);
+                let Some(pos) = self.tabs.iter().position(|t| t.id == target) else {
+                    self.tabs.insert(from, tab);
+                    return;
+                };
+                let to = if after { pos + 1 } else { pos };
+                self.tabs.insert(to, tab);
+                self.save_session();
+                self.layout();
+                self.broadcast();
+            }
         }
     }
 
@@ -1808,6 +2147,50 @@ impl App {
                 let installed: Vec<String> = self.extensions.iter().map(|e| e.id.clone()).collect();
                 for item in &mut self.catalog {
                     item.installed = installed.contains(&item.id);
+                }
+                self.broadcast();
+            }
+            UserEvent::AccountAuthed(result) => {
+                match result {
+                    Ok((server, email, token)) => {
+                        self.account = Account {
+                            server,
+                            email: email.clone(),
+                            token,
+                            last_sync: 0,
+                            last_hash: String::new(),
+                        };
+                        save_account(&self.account);
+                        self.account_message = format!(
+                            "Signed in as {email}. Press Sync now to load or save your data."
+                        );
+                    }
+                    Err(err) => self.account_message = format!("Could not sign in: {err}"),
+                }
+                self.broadcast();
+            }
+            UserEvent::AccountSynced(result, local_hash) => {
+                match result {
+                    Ok(SyncOutcome::UpToDate) => {
+                        self.account_message = String::from("Everything is up to date.");
+                    }
+                    Ok(SyncOutcome::Pushed(updated)) => {
+                        self.account.last_sync = updated;
+                        self.account.last_hash = local_hash;
+                        save_account(&self.account);
+                        self.account_message = String::from("Synced. Your data is saved to your account.");
+                    }
+                    Ok(SyncOutcome::Pulled(data, updated)) => {
+                        self.apply_sync_data(&data);
+                        let snapshot = self.sync_snapshot();
+                        self.account.last_hash = hash_text(&snapshot.to_string());
+                        self.account.last_sync = updated;
+                        save_account(&self.account);
+                        self.account_message = String::from("Synced. Your saved data was loaded.");
+                    }
+                    Err(err) => {
+                        self.account_message = format!("Sync failed: {err}");
+                    }
                 }
                 self.broadcast();
             }
@@ -2086,6 +2469,9 @@ fn main() -> wry::Result<()> {
         extension_sources: load_extension_sources(),
         catalog: Vec::new(),
         extension_message: String::new(),
+        account: load_account(),
+        account_message: String::new(),
+        command_open: false,
         engine: None,
         history: load_history(),
         history_open: false,
@@ -2199,4 +2585,154 @@ fn main() -> wry::Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_is_stable_and_changes_with_the_text() {
+        assert_eq!(hash_text("same"), hash_text("same"));
+        assert_ne!(hash_text("one"), hash_text("two"));
+        assert_eq!(hash_text("test").len(), 16);
+    }
+
+    #[test]
+    fn first_sync_pulls_when_the_account_has_data() {
+        assert_eq!(sync_decision("", "abc", true, 10, 0), SyncDecision::Pull);
+        assert_eq!(sync_decision("", "abc", false, 0, 0), SyncDecision::Push);
+    }
+
+    #[test]
+    fn sync_pushes_local_changes_and_pulls_newer_account_data() {
+        assert_eq!(sync_decision("abc", "def", true, 10, 10), SyncDecision::Push);
+        assert_eq!(sync_decision("abc", "abc", true, 20, 10), SyncDecision::Pull);
+        assert_eq!(sync_decision("abc", "abc", true, 10, 10), SyncDecision::UpToDate);
+        assert_eq!(sync_decision("abc", "abc", false, 0, 10), SyncDecision::Push);
+    }
+
+    // Starts the real account API handlers on a local port with a fake Redis,
+    // then signs up and syncs two computers through it.
+    #[test]
+    fn account_api_round_trip() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = match Command::new("node")
+            .arg("websites/swivly-site/scripts/serve-mock.mjs")
+            .stdout(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                eprintln!("skipping account API test: could not start node: {err}");
+                return;
+            }
+        };
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut port = String::new();
+        let mut line = String::new();
+        for _ in 0..20 {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Some(value) = line.trim().strip_prefix("PORT=") {
+                port = value.to_string();
+                break;
+            }
+        }
+        assert!(!port.is_empty(), "mock account server did not report a port");
+
+        let server = format!("http://127.0.0.1:{port}");
+        let signed_up = api_request(
+            "POST",
+            &api_url(&server, "api/signup"),
+            None,
+            Some(serde_json::json!({ "email": "rust@example.com", "password": "password123" })),
+        )
+        .expect("signup");
+        let token = signed_up["token"].as_str().unwrap_or("").to_string();
+        assert!(token.len() >= 40, "signup should return a token");
+
+        let snap_a = serde_json::json!({
+            "settings": { "theme": "forest" },
+            "bookmarks": [{ "title": "Example", "url": "https://example.com" }],
+            "extensionSources": [],
+            "zoom": {},
+        });
+        let hash_a = hash_text(&snap_a.to_string());
+        let mut device1 = Account {
+            server: server.clone(),
+            email: "rust@example.com".into(),
+            token: token.clone(),
+            last_sync: 0,
+            last_hash: String::new(),
+        };
+        match sync_now(&device1, &snap_a, &hash_a).expect("first sync") {
+            SyncOutcome::Pushed(updated) => {
+                assert!(updated > 0);
+                device1.last_sync = updated;
+                device1.last_hash = hash_a.clone();
+            }
+            _ => panic!("first sync should push"),
+        }
+
+        // A second computer logs in and pulls the saved data.
+        let device2 = Account {
+            server: server.clone(),
+            email: "rust@example.com".into(),
+            token: token.clone(),
+            last_sync: 0,
+            last_hash: String::new(),
+        };
+        let snap_b = serde_json::json!({ "settings": { "theme": "paper" }, "bookmarks": [] });
+        let hash_b = hash_text(&snap_b.to_string());
+        match sync_now(&device2, &snap_b, &hash_b).expect("second computer sync") {
+            SyncOutcome::Pulled(data, updated) => {
+                assert_eq!(data, snap_a);
+                assert!(updated > 0);
+            }
+            _ => panic!("a fresh computer should pull saved data"),
+        }
+
+        // The first computer changes a setting and pushes it. A third computer
+        // that already synced sees the new data.
+        let snap_c = serde_json::json!({
+            "settings": { "theme": "graphite" },
+            "bookmarks": [{ "title": "Example", "url": "https://example.com" }],
+            "extensionSources": [],
+            "zoom": {},
+        });
+        let hash_c = hash_text(&snap_c.to_string());
+        let synced_at = match sync_now(&device1, &snap_c, &hash_c).expect("push change") {
+            SyncOutcome::Pushed(updated) => updated,
+            _ => panic!("a local change should push"),
+        };
+        let device3 = Account {
+            server: server.clone(),
+            email: "rust@example.com".into(),
+            token: token.clone(),
+            last_sync: device1.last_sync,
+            last_hash: hash_a.clone(),
+        };
+        match sync_now(&device3, &snap_a, &hash_a).expect("pull change") {
+            SyncOutcome::Pulled(data, _) => assert_eq!(data, snap_c),
+            _ => panic!("a synced computer should pull newer account data"),
+        }
+        device1.last_sync = synced_at;
+        device1.last_hash = hash_c.clone();
+        assert!(matches!(
+            sync_now(&device1, &snap_c, &hash_c).expect("no change"),
+            SyncOutcome::UpToDate
+        ));
+
+        let bad = Account { token: "wrong".into(), ..device1 };
+        let err = sync_now(&bad, &snap_c, &hash_c).expect_err("bad token should fail");
+        assert!(err.to_lowercase().contains("log in"), "unexpected error: {err}");
+
+        let _ = child.kill();
+    }
 }
