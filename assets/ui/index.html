@@ -421,28 +421,7 @@ button:disabled { opacity: 0.45; }
         </div>
         <div class="settings-pane hidden" data-pane="account">
         <h3>Account</h3>
-        <p class="fav-none">Make a free Swivly account to sync favorites, settings, extension sources, and site zoom between computers. The password is not saved on this computer.</p>
-        <div id="acct-state" class="fav-none"></div>
-        <div class="field">
-          <label for="acct-server">Account server</label>
-          <input id="acct-server" type="text" placeholder="https://swivly.cyou" spellcheck="false">
-        </div>
-        <div class="field">
-          <label for="acct-email">Email</label>
-          <input id="acct-email" type="text" placeholder="you@example.com" spellcheck="false" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="acct-password">Password</label>
-          <input id="acct-password" type="password" placeholder="At least 8 characters" autocomplete="off">
-        </div>
-        <div class="ext-actions">
-          <button id="acct-signup" class="primary">Sign up</button>
-          <button id="acct-login" class="ghost">Log in</button>
-          <button id="acct-sync" class="ghost">Sync now</button>
-          <button id="acct-logout" class="ghost">Log out</button>
-          <button id="acct-open" class="ghost">Open account page</button>
-        </div>
-        <p id="acct-msg" class="fav-none"></p>
+        <p class="fav-none">Accounts are coming soon. Account sign up and sync are not ready yet.</p>
         </div>
         <div class="settings-pane hidden" data-pane="advanced">
         <h3>Own engine (preview)</h3>
@@ -529,8 +508,6 @@ const ui = {
   customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
   background: $('set-background'),
-  acctState: $('acct-state'), acctServer: $('acct-server'), acctEmail: $('acct-email'), acctPassword: $('acct-password'),
-  acctSignup: $('acct-signup'), acctLogin: $('acct-login'), acctSync: $('acct-sync'), acctLogout: $('acct-logout'), acctOpen: $('acct-open'), acctMsg: $('acct-msg'),
   cmdbar: $('cmdbar'), cmdInput: $('cmd-input'), cmdList: $('cmd-list'),
   engDemo: $('eng-demo'), engTab: $('eng-tab'), extSite: $('ext-site'),
   history: $('history'), historyClose: $('history-close'), historyDone: $('history-done'), historySearch: $('history-search'), historyList: $('history-list'), historyClear: $('history-clear'),
@@ -915,6 +892,7 @@ function renderCatalog() {
 }
 
 function renderAccount() {
+  if (!ui.acctState) return;
   const a = state.account || {};
   ui.acctMsg.textContent = state.accountMessage || '';
   if (a.signedIn) {
@@ -1280,18 +1258,6 @@ function showSettingsPane(name) {
 for (const tab of document.querySelectorAll('.settings-tab')) {
   tab.addEventListener('click', () => showSettingsPane(tab.dataset.pane));
 }
-function sendAccountAuth(mode) {
-  const server = ui.acctServer.value.trim();
-  const email = ui.acctEmail.value.trim();
-  const password = ui.acctPassword.value;
-  ui.acctPassword.value = '';
-  send({ cmd: 'accountAuth', mode, server, email, password });
-}
-ui.acctSignup.addEventListener('click', () => sendAccountAuth('signup'));
-ui.acctLogin.addEventListener('click', () => sendAccountAuth('login'));
-ui.acctSync.addEventListener('click', () => send({ cmd: 'accountSync' }));
-ui.acctLogout.addEventListener('click', () => send({ cmd: 'accountLogOut' }));
-ui.acctOpen.addEventListener('click', () => send({ cmd: 'openAccountPage', server: ui.acctServer.value.trim() }));
 ui.cmdInput.addEventListener('input', () => { cmdIndex = 0; renderCommandList(); });
 ui.cmdInput.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {

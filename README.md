@@ -21,8 +21,8 @@ use the same renderer as other apps on your machine.
 - Zoom per site (Ctrl+= bigger, Ctrl+- smaller, Ctrl+0 reset). The zoom is
   kept for each site.
 - Export and import your settings and favorites (Settings -> Backup)
-- Swivly account: sign up, log in, and sync favorites, settings, extension
-  sources, and site zoom between computers (Settings -> Account)
+- Swivly account: the Account tab and account page say accounts are coming
+  soon. The sync code and server are still in the repo for later.
 - The session also saves when you open a page, so a crash keeps your tabs
 - Address bar with a padlock icon, a favorites star, and search
 - Favorites bar under the toolbar, and favorite tiles on the new tab page
@@ -230,12 +230,13 @@ the folder instead.
 
 ## Account and sync
 
-The account service lives in the private repo
-[Swivly/swivly-site](https://github.com/Swivly/swivly-site). It is a static
-site plus small API routes for Cloudflare Pages (`functions/api/`) and
-Vercel (`api/`). Sign up page: `/account/`. Data is stored in Upstash Redis
-(free plan). The README in that repo has the Cloudflare Pages deploy steps,
-the API list, and the test command.
+Accounts are coming soon. The account tab in Settings and the account page
+at `/account/` show that message. The account service code is still in the
+private repo [Swivly/swivly-site](https://github.com/Swivly/swivly-site): a
+static site plus small API routes for Cloudflare Workers/Pages
+(`functions/api/` and `worker.js`) and Vercel (`api/`). Data is stored in
+Upstash Redis (free plan). The README in that repo has the deploy steps, the
+API list, and the test command.
 
 In Swivly, open Settings -> Account. The default account server is
 `https://swivly.cyou`. Change it to your Cloudflare Pages or Vercel URL if
