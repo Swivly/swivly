@@ -123,7 +123,7 @@ impl Default for Settings {
             custom_bg: "#202020".into(),
             custom_surface: "#2b2b2b".into(),
             custom_text: "#f3f3f3".into(),
-            search_engine: "bing".into(),
+            search_engine: "swivly".into(),
             homepage: "newtab".into(),
             restore_session: true,
             background: "aurora".into(),
@@ -272,6 +272,7 @@ struct ContentScript {
 
 fn search_prefix(engine: &str) -> &'static str {
     match engine {
+        "swivly" => "https://search.swivly.cyou/?q=",
         "duckduckgo" => "https://duckduckgo.com/?q=",
         "google" => "https://www.google.com/search?q=",
         "brave" => "https://search.brave.com/search?q=",

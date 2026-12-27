@@ -90,7 +90,7 @@ each page forwards the keyboard shortcuts.
 | `radius` | `8` | Pixels, 0 to 20 |
 | `customBg`, `customSurface`, `customText` | dark grays | Used by the `custom` theme |
 | `background` | `aurora` | `aurora`, `waves`, `drift`, `none` (new tab page) |
-| `searchEngine` | `bing` | `bing`, `duckduckgo`, `google`, `brave`, `startpage` |
+| `searchEngine` | `swivly` | `swivly`, `bing`, `duckduckgo`, `google`, `brave`, `startpage` |
 | `homepage` | `newtab` | `newtab` or a URL |
 | `restoreSession` | `true` | Reopen tabs on start |
 
@@ -131,6 +131,11 @@ tabs still use WebView2 and work as before.
 ## Extensions
 
 Extensions are plain folders in `%APPDATA%\Swivly\extensions\`.
+
+**Search with Swivly Search.** Swivly uses https://search.swivly.cyou/?q= as
+its default search engine. The site lives in `Swivly/swivly-search` and runs
+on Cloudflare Pages. It checks a small Swivly site list first, then shows
+web results. Change the engine in Settings -> Search engine.
 
 **Get extensions (catalog and zip files).** The extensions website is at
 https://extensions.swivly.cyou (also https://extensions.swivly.bond) and is
