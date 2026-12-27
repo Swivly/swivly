@@ -132,8 +132,10 @@ tabs still use WebView2 and work as before.
 
 Extensions are plain folders in `%APPDATA%\Swivly\extensions\`.
 
-**Get extensions (catalog and zip files).** Swivly pulls its extension list
-from the public catalog repo
+**Get extensions (catalog and zip files).** The extensions website is at
+https://extensions.swivly.cyou (also https://extensions.swivly.bond) and is
+hosted on Cloudflare Pages from the `Swivly/swivly-extensions` repo. Swivly
+pulls its extension list from the public catalog repo
 [Swivly/swivly-extensions-index](https://github.com/Swivly/swivly-extensions-index).
 In Settings -> Extensions -> Get extensions, press **Install** next to an
 extension. Swivly downloads its zip and unpacks it into the extensions
@@ -217,13 +219,15 @@ the folder instead.
 
 The account service lives in the private repo
 [Swivly/swivly-site](https://github.com/Swivly/swivly-site). It is a static
-site plus small Vercel functions in `api/`. Sign up page: `/account/`.
-Data is stored in Upstash Redis (free plan). The README in that repo has
-the deploy steps and the API list.
+site plus small API routes for Cloudflare Pages (`functions/api/`) and
+Vercel (`api/`). Sign up page: `/account/`. Data is stored in Upstash Redis
+(free plan). The README in that repo has the Cloudflare Pages deploy steps,
+the API list, and the test command.
 
-In Swivly, open Settings -> Account. Enter the account server address (the
-Vercel URL, for example `https://swivly-site.vercel.app`), then sign up or
-log in with email and password. Press **Sync now**:
+In Swivly, open Settings -> Account. The default account server is
+`https://swivly.cyou`. Change it to your Cloudflare Pages or Vercel URL if
+yours is different. Then sign up or log in with email and password. Press
+**Sync now**:
 
 - On a computer that has never synced, Sync now loads your saved data when
   the account has some. Otherwise it sends your local data.

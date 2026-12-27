@@ -38,7 +38,7 @@ const REPO_URL: &str = "https://github.com/Swivly/swivly";
 const DEFAULT_EXTENSION_SOURCE: &str =
     "https://raw.githubusercontent.com/Swivly/swivly-extensions-index/main/extensions.json";
 // Where the Swivly account site is hosted by default. Change it in Settings.
-const DEFAULT_ACCOUNT_SERVER: &str = "https://swivly-site.vercel.app";
+const DEFAULT_ACCOUNT_SERVER: &str = "https://swivly.cyou";
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 
