@@ -30,8 +30,9 @@ use the same renderer as other apps on your machine.
 - Home button, back, forward, reload, and a thin loading line while pages load
 - `window.open` and `target="_blank"` open in a new tab
 - Your open tabs come back on the next start
-- Settings: Dark, Light, Forest, or a custom theme, accent color, corner
-  radius, search engine, home page, session restore, and a favorites list
+- Settings with tabs: Appearance (theme, background, accent color, corner
+  radius), Browsing (search engine, home page, startup, favorites), Extensions,
+  Account, and Advanced (own engine preview, backup, about)
 - Settings and favorites are plain JSON files, so you can edit them by hand
 
 Shortcuts: `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+Shift+T` reopen tab,
@@ -137,19 +138,21 @@ its default search engine. The site lives in `Swivly/swivly-search` and runs
 on Cloudflare Pages. It checks a small Swivly site list first, then shows
 web results. Change the engine in Settings -> Search engine.
 
-**Get extensions (catalog and zip files).** The extensions website is at
-https://extensions.swivly.cyou (also https://extensions.swivly.bond) and is
-hosted on Cloudflare Pages from the `Swivly/swivly-extensions` repo. Swivly
-pulls its extension list from the public catalog repo
-[Swivly/swivly-extensions-index](https://github.com/Swivly/swivly-extensions-index).
-In Settings -> Extensions -> Get extensions, press **Install** next to an
-extension. Swivly downloads its zip and unpacks it into the extensions
-folder. You can also:
+**Manage extensions on the extensions site.** All extension management
+happens at https://extensions.swivly.cyou (also https://extensions.swivly.bond),
+hosted on Cloudflare Pages from the `Swivly/swivly-extensions` repo. Open it
+in Swivly from Settings -> Extensions -> **Open extension manager**. The page
+talks to the browser in that tab and lets you:
 
-- Add more catalog sources (any URL that returns the same JSON format).
-- Remove any source, including the default one.
+- Turn installed extensions on or off and reload the list.
+- Open the extensions folder.
+- Install an extension from the catalog (Swivly downloads its zip and
+  unpacks it into the extensions folder).
+- Add or remove catalog sources (any URL that returns the same JSON format).
 - Install a zip file from a URL or a path on this computer.
 
+The catalog comes from the public repo
+[Swivly/swivly-extensions-index](https://github.com/Swivly/swivly-extensions-index).
 The catalog JSON format is:
 
 ```json

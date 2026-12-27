@@ -168,10 +168,15 @@ body[data-bg='drift'] #newtab::before { inset: -60% 0 0 0; opacity: 0.5; backgro
 #settings { padding: 24px 16px; overflow-y: auto; background: var(--bg); }
 #settings::-webkit-scrollbar { width: 10px; }
 #settings::-webkit-scrollbar-thumb { background: var(--surface-2); border-radius: 5px; }
-.settings-card { width: min(680px, 100%); margin: 0 auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.settings-card { width: min(760px, 100%); margin: 0 auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .settings-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; border-bottom: 1px solid var(--border); }
 .settings-head h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.settings-tabs { display: flex; gap: 2px; padding: 8px 12px 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
+.settings-tab { padding: 8px 12px; border: 0; border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; white-space: nowrap; cursor: default; }
+.settings-tab:hover { background: var(--hover); color: var(--text); }
+.settings-tab.active { color: var(--text); border-bottom-color: var(--accent); }
 .settings-body { padding: 2px 20px 16px; user-select: text; }
+.settings-pane { padding-top: 2px; }
 .settings-body h3 { margin: 20px 0 4px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; }
 .field { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--border); }
 .field:last-child { border-bottom: 0; }
@@ -328,7 +333,15 @@ button:disabled { opacity: 0.45; }
         <h2>Settings</h2>
         <button id="settings-close" class="icon-btn" title="Close" aria-label="Close settings"><svg class="icon"><use href="#i-close"/></svg></button>
       </div>
+      <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+        <button class="settings-tab active" role="tab" data-pane="appearance" type="button">Appearance</button>
+        <button class="settings-tab" role="tab" data-pane="browsing" type="button">Browsing</button>
+        <button class="settings-tab" role="tab" data-pane="extensions" type="button">Extensions</button>
+        <button class="settings-tab" role="tab" data-pane="account" type="button">Account</button>
+        <button class="settings-tab" role="tab" data-pane="advanced" type="button">Advanced</button>
+      </div>
       <div class="settings-body">
+        <div class="settings-pane" data-pane="appearance">
         <h3>Appearance</h3>
         <div class="field">
           <label for="set-theme">Theme</label>
@@ -368,6 +381,8 @@ button:disabled { opacity: 0.45; }
           <div class="field"><label for="set-text">Text</label><input id="set-text" type="color"></div>
         </div>
 
+        </div>
+        <div class="settings-pane hidden" data-pane="browsing">
         <h3>Browsing</h3>
         <div class="field">
           <label for="set-search">Search engine</label>
@@ -394,38 +409,17 @@ button:disabled { opacity: 0.45; }
         <h3>Favorites</h3>
         <div id="fav-list" class="fav-list"></div>
 
+        </div>
+        <div class="settings-pane hidden" data-pane="extensions">
         <h3>Extensions</h3>
-        <div id="ext-list" class="ext-list"></div>
-        <p class="fav-none">Unpacked Chrome or Edge extension folders load from the extensions folder. Content scripts (js and css) work. Popups, background pages, and the Chrome Web Store do not work yet. Changes apply to new tabs.</p>
+        <p class="fav-none">Extensions are managed on the Swivly extensions site at extensions.swivly.cyou (also extensions.swivly.bond). Open the manager in a tab to install, turn on or off, reload, open the extensions folder, add catalog sources, or install a zip file.</p>
+        <p class="fav-none">Unpacked Chrome or Edge content scripts (js and css) work. Popups, background pages, and the Chrome Web Store do not work yet. Changes apply to new tabs.</p>
         <div class="ext-actions">
-          <button id="ext-open" class="ghost">Open extensions folder</button>
-          <button id="ext-reload" class="ghost">Reload list</button>
+          <button id="ext-site" class="primary">Open extension manager</button>
         </div>
 
-        <h3>Get extensions</h3>
-        <p class="fav-none">Swivly pulls its extension list from the Swivly catalog on GitHub. Add more catalog sources, or install a zip file from a URL or a path on your computer.</p>
-        <div id="ext-sources" class="ext-list"></div>
-        <form id="ext-source-form" class="ext-form" autocomplete="off">
-          <input id="ext-source-input" type="text" placeholder="Add a catalog source URL" spellcheck="false" aria-label="Catalog source URL">
-          <button type="submit" class="ghost">Add source</button>
-        </form>
-        <form id="ext-zip-form" class="ext-form" autocomplete="off">
-          <input id="ext-zip-input" type="text" placeholder="Zip file path or URL" spellcheck="false" aria-label="Zip file path or URL">
-          <button type="submit" class="ghost">Install zip</button>
-        </form>
-        <p id="ext-msg" class="fav-none"></p>
-        <div id="ext-catalog" class="ext-list"></div>
-        <div class="ext-actions">
-          <button id="ext-refresh" class="ghost">Refresh extension list</button>
         </div>
-
-        <h3>Own engine (preview)</h3>
-        <p class="fav-none">A small page renderer built in Swivly. It has its own HTML and CSS code. It does not use WebView2. It opens in its own window.</p>
-        <div class="ext-actions">
-          <button id="eng-demo" class="ghost">Open demo page</button>
-          <button id="eng-tab" class="ghost">Open this tab in the engine</button>
-        </div>
-
+        <div class="settings-pane hidden" data-pane="account">
         <h3>Account</h3>
         <p class="fav-none">Make a free Swivly account to sync favorites, settings, extension sources, and site zoom between computers. The password is not saved on this computer.</p>
         <div id="acct-state" class="fav-none"></div>
@@ -449,6 +443,14 @@ button:disabled { opacity: 0.45; }
           <button id="acct-open" class="ghost">Open account page</button>
         </div>
         <p id="acct-msg" class="fav-none"></p>
+        </div>
+        <div class="settings-pane hidden" data-pane="advanced">
+        <h3>Own engine (preview)</h3>
+        <p class="fav-none">A small page renderer built in Swivly. It has its own HTML and CSS code. It does not use WebView2. It opens in its own window.</p>
+        <div class="ext-actions">
+          <button id="eng-demo" class="ghost">Open demo page</button>
+          <button id="eng-tab" class="ghost">Open this tab in the engine</button>
+        </div>
 
         <h3>Backup</h3>
         <p class="fav-none">Export saves your settings and favorites to backup.json in the Swivly data folder. Import loads that file again.</p>
@@ -460,6 +462,7 @@ button:disabled { opacity: 0.45; }
         <h3>About</h3>
         <p class="muted small" style="margin:6px 0">Swivly <span id="version">0.1.0</span> &middot; MIT license &middot; github.com/Swivly/swivly</p>
         <button id="repo-open" class="ghost">Open the repository</button>
+        </div>
       </div>
       <div class="settings-foot">
         <button id="settings-done" class="primary">Done</button>
@@ -525,13 +528,11 @@ const ui = {
   theme: $('set-theme'), accent: $('set-accent'), accentValue: $('accent-value'), radius: $('set-radius'), radiusValue: $('radius-value'),
   customRow: $('custom-colors'), customBg: $('set-bg'), customSurface: $('set-surface'), customText: $('set-text'),
   search: $('set-search'), homepage: $('set-homepage'), restore: $('set-restore'), favList: $('fav-list'), version: $('version'),
-  background: $('set-background'), extList: $('ext-list'), extOpen: $('ext-open'), extReload: $('ext-reload'),
+  background: $('set-background'),
   acctState: $('acct-state'), acctServer: $('acct-server'), acctEmail: $('acct-email'), acctPassword: $('acct-password'),
   acctSignup: $('acct-signup'), acctLogin: $('acct-login'), acctSync: $('acct-sync'), acctLogout: $('acct-logout'), acctOpen: $('acct-open'), acctMsg: $('acct-msg'),
   cmdbar: $('cmdbar'), cmdInput: $('cmd-input'), cmdList: $('cmd-list'),
-  extSources: $('ext-sources'), extSourceForm: $('ext-source-form'), extSourceInput: $('ext-source-input'),
-  extZipForm: $('ext-zip-form'), extZipInput: $('ext-zip-input'), extCatalog: $('ext-catalog'), extMsg: $('ext-msg'), extRefresh: $('ext-refresh'),
-  engDemo: $('eng-demo'), engTab: $('eng-tab'),
+  engDemo: $('eng-demo'), engTab: $('eng-tab'), extSite: $('ext-site'),
   history: $('history'), historyClose: $('history-close'), historyDone: $('history-done'), historySearch: $('history-search'), historyList: $('history-list'), historyClear: $('history-clear'),
   downloads: $('downloads'), downloadsClose: $('downloads-close'), downloadsDone: $('downloads-done'), downloadsList: $('download-list'), downloadsFolder: $('downloads-folder'), downloadsClear: $('downloads-clear'),
   findStrip: $('findstrip'), findInput: $('find-input'), findPrev: $('find-prev'), findNext: $('find-next'), findClose: $('find-close'),
@@ -797,6 +798,7 @@ function renderTiles() {
 }
 
 function renderExtensions() {
+  if (!ui.extList) return;
   ui.extList.textContent = '';
   const list = state.extensions || [];
   if (!list.length) {
@@ -834,6 +836,7 @@ function renderExtensions() {
 }
 
 function renderExtensionSources() {
+  if (!ui.extSources) return;
   ui.extSources.textContent = '';
   const list = state.extensionSources || [];
   if (!list.length) {
@@ -865,6 +868,7 @@ function renderExtensionSources() {
 }
 
 function renderCatalog() {
+  if (!ui.extCatalog) return;
   ui.extCatalog.textContent = '';
   ui.extMsg.textContent = state.extensionMessage || '';
   const list = state.catalog || [];
@@ -1261,23 +1265,21 @@ ui.settingsBtn.addEventListener('click', () => send({ cmd: 'settingsOpen', open:
 ui.settingsClose.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
 ui.settingsDone.addEventListener('click', () => send({ cmd: 'settingsOpen', open: false }));
 ui.repoOpen.addEventListener('click', () => send({ cmd: 'openRepo' }));
-ui.extOpen.addEventListener('click', () => send({ cmd: 'openExtensionsFolder' }));
-ui.extReload.addEventListener('click', () => send({ cmd: 'reloadExtensions' }));
-ui.extRefresh.addEventListener('click', () => send({ cmd: 'refreshCatalog' }));
-ui.extSourceForm.addEventListener('submit', (event) => {
-  event.preventDefault();
-  const url = ui.extSourceInput.value.trim();
-  if (!url) return;
-  ui.extSourceInput.value = '';
-  send({ cmd: 'addExtensionSource', url });
-});
-ui.extZipForm.addEventListener('submit', (event) => {
-  event.preventDefault();
-  const path = ui.extZipInput.value.trim();
-  if (!path) return;
-  ui.extZipInput.value = '';
-  send({ cmd: 'installExtensionZip', path });
-});
+ui.extSite.addEventListener('click', () => send({ cmd: 'openExtensionsSite' }));
+
+let settingsPane = 'appearance';
+function showSettingsPane(name) {
+  settingsPane = name;
+  for (const tab of document.querySelectorAll('.settings-tab')) {
+    tab.classList.toggle('active', tab.dataset.pane === name);
+  }
+  for (const pane of document.querySelectorAll('.settings-pane')) {
+    pane.classList.toggle('hidden', pane.dataset.pane !== name);
+  }
+}
+for (const tab of document.querySelectorAll('.settings-tab')) {
+  tab.addEventListener('click', () => showSettingsPane(tab.dataset.pane));
+}
 function sendAccountAuth(mode) {
   const server = ui.acctServer.value.trim();
   const email = ui.acctEmail.value.trim();

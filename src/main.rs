@@ -39,6 +39,9 @@ const DEFAULT_EXTENSION_SOURCE: &str =
     "https://raw.githubusercontent.com/Swivly/swivly-extensions-index/main/extensions.json";
 // Where the Swivly account site is hosted by default. Change it in Settings.
 const DEFAULT_ACCOUNT_SERVER: &str = "https://swivly.cyou";
+// The extensions site. Extension management lives there, and it talks to
+// the app while it is open in a tab.
+const EXTENSIONS_SITE: &str = "https://extensions.swivly.cyou/";
 
 const UI_HTML: &str = include_str!("../assets/ui/index.html");
 
@@ -341,6 +344,23 @@ fn load_session() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// True for pages on the extensions site (extensions.swivly.cyou,
+// extensions.swivly.bond, and any other extensions.<domain> host).
+fn is_extension_manager_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host.starts_with("extensions.") || host == "swivly-extensions.pages.dev"
 }
 
 fn is_web_url(url: &str) -> bool {
@@ -1062,6 +1082,7 @@ enum Command {
     ToggleExtension { id: String, enabled: bool },
     ReloadExtensions,
     OpenExtensionsFolder,
+    OpenExtensionsSite,
     RefreshCatalog,
     AddExtensionSource { url: String },
     RemoveExtensionSource { url: String },
@@ -1279,11 +1300,32 @@ impl App {
         })
     }
 
+    // The smaller state sent to the extensions site's manager page.
+    fn extension_state_json(&self) -> Value {
+        serde_json::json!({
+            "extensions": self.extensions,
+            "extensionSources": self.extension_sources,
+            "catalog": self.catalog,
+            "extensionMessage": self.extension_message,
+            "extensionsSite": EXTENSIONS_SITE,
+            "version": APP_VERSION,
+        })
+    }
+
     fn broadcast(&self) {
         let state = self.state_json().to_string();
         let _ = self
             .ui
             .evaluate_script(&format!("window.__swivlyState && window.__swivlyState({state})"));
+        // The extensions site manages extensions, so it gets its own state too.
+        let ext_state = self.extension_state_json().to_string();
+        let script =
+            format!("window.__swivlyState && window.__swivlyState({ext_state})");
+        for tab in &self.tabs {
+            if is_extension_manager_url(&tab.url) {
+                let _ = tab.webview.evaluate_script(&script);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1733,6 +1775,11 @@ impl App {
                 self.broadcast();
             }
             Command::OpenExtensionsFolder => open_folder(&extensions_dir()),
+            Command::OpenExtensionsSite => {
+                self.extension_message = String::from("Loading extension list...");
+                self.create_tab(Some(EXTENSIONS_SITE.to_string()), true);
+                self.refresh_catalog();
+            }
             Command::RefreshCatalog => {
                 self.extension_message = String::from("Loading extension list...");
                 self.broadcast();
@@ -2735,5 +2782,17 @@ mod tests {
         assert!(err.to_lowercase().contains("log in"), "unexpected error: {err}");
 
         let _ = child.kill();
+    }
+
+    #[test]
+    fn extension_manager_url_matches_only_extensions_hosts() {
+        assert!(is_extension_manager_url("https://extensions.swivly.cyou/"));
+        assert!(is_extension_manager_url("https://extensions.swivly.bond/manage"));
+        assert!(is_extension_manager_url("https://extensions.example.com/"));
+        assert!(is_extension_manager_url("https://swivly-extensions.pages.dev/"));
+        assert!(!is_extension_manager_url("https://swivly.cyou/"));
+        assert!(!is_extension_manager_url("https://evil.com/extensions.swivly.cyou"));
+        assert!(!is_extension_manager_url("https://not-extensions.swivly.cyou/"));
+        assert!(!is_extension_manager_url(""));
     }
 }
