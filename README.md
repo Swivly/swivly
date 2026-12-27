@@ -16,7 +16,8 @@ extensions from Chrome, and search the web.
   default browser
 - Links from other apps open in the open Swivly window
 - Passwords: import a CSV from Chrome, Edge, or Firefox and fill logins on
-  the same site. On Windows passwords are locked with DPAPI.
+  the same HTTPS site or localhost page. Plain HTTP pages never get a
+  password. On Windows passwords are locked with DPAPI.
 - Chrome and Edge extensions run in the WebView2 extension engine (content
   scripts, background workers, storage, tabs). Import installed extensions
   from Chrome or Edge in Settings -> Extensions.
@@ -125,6 +126,8 @@ each page forwards the keyboard shortcuts.
 - `native-extensions.json` — which WebView2 profile extension belongs to
   which extension folder
 - `extensions/` — your extension folders
+- `chrome-extensions/` — copies of extensions imported from Chrome, Edge,
+  Brave, and Chromium. Kept away from `extensions/` so upgrades keep them.
 - `extensions.json` — which extensions are turned off
 - `extension-sources.json` — the catalog source URLs (the Swivly catalog is the default)
 - `account.json` — your account server, email, session token, and last sync time
@@ -253,8 +256,11 @@ folders and the on/off boxes, so they stay on or off across restarts.
 
 The Extensions tab in Settings has **Import Chrome and Edge extensions**.
 It copies the unpacked extensions installed in Chrome, Edge, Brave, or
-Chromium on this computer into Swivly's extensions folder and turns them
-on. Restart Swivly to restart an extension.
+Chromium on this computer into `%APPDATA%\Swivly\chrome-extensions\` and
+turns them on. Imported copies stay in that folder across upgrades. Press
+the button again after an extension updates in Chrome: Swivly replaces the
+old copy when the version changes, and the folder name stays the same so
+WebView2 keeps the extension data. Restart Swivly to restart an extension.
 
 These parts still do NOT work: the extension toolbar popup (Swivly has no
 extension toolbar yet), the options page, the side panel, `webRequest`

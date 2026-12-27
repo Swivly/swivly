@@ -425,7 +425,7 @@ button:disabled { opacity: 0.45; }
         <div class="settings-pane hidden" data-pane="passwords">
         <h3>Passwords</h3>
         <p class="fav-none">Import passwords from a CSV file that Chrome, Edge, or Firefox exported. In Chrome or Edge, open the password manager and press Export passwords. In Firefox, open about:logins, press the menu, then Export logins. The file usually goes to your Downloads folder as passwords.csv.</p>
-        <p class="fav-none">Swivly fills saved passwords into login forms on the same site. Passwords are locked to your Windows user account.</p>
+        <p class="fav-none">Swivly fills saved passwords into login forms on the same HTTPS site or on localhost. Plain HTTP pages never get a password. Passwords are locked to your Windows user account.</p>
         <div class="ext-form">
           <input id="pw-path" type="text" placeholder="C:\Users\you\Downloads\passwords.csv" spellcheck="false" aria-label="Password CSV file path">
           <button id="pw-import" class="primary">Import CSV</button>

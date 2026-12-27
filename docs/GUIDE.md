@@ -14,9 +14,21 @@ passwords and extensions from Chrome.
    need admin rights.
 3. Pick the Start menu and desktop shortcuts you want, then press Install.
 
-Swivly installs in `%LOCALAPPDATA%\Programs\Swivly`. You can remove it
-later from **Settings -> Apps -> Installed apps -> Swivly**. Your data in
-`%APPDATA%\Swivly\` stays when you uninstall.
+Swivly installs in `%LOCALAPPDATA%\Programs\Swivly`. To remove Swivly:
+
+1. Open **Start**, type Swivly, press the right mouse button on Swivly, and
+   press **Uninstall**. Or open **Settings -> Apps -> Installed apps**
+   (Windows 11) or **Settings -> Apps -> Apps & features** (Windows 10),
+   find **Swivly**, press the menu button, and press **Uninstall**.
+2. Follow the steps in the uninstall window.
+
+Uninstalling removes the program, the shortcuts, and the default browser
+entries. Your data in `%APPDATA%\Swivly\` stays when you uninstall.
+Delete that folder yourself if you also want to remove your passwords,
+extensions, and settings.
+
+When you run a new Swivly installer, it updates the program and keeps your
+data.
 
 ### From the source
 
@@ -59,7 +71,9 @@ Swivly keeps your tabs and restores them on the next start.
 ## Move your passwords from Chrome, Edge, or Firefox
 
 Swivly can import a password CSV file and fill the logins into login forms
-on the same site.
+on the same site. Swivly fills a saved login only on HTTPS pages and on
+pages served by this computer (`localhost`, `127.0.0.1`, `::1`). It does
+not fill passwords into plain HTTP pages on the network.
 
 1. Export the passwords to a file:
    - **Chrome**: open `chrome://password-manager/settings`, press
@@ -98,9 +112,14 @@ Content scripts, background workers, storage, tabs, and messaging work.
 2. In Swivly, press Ctrl+, to open Settings and open **Extensions**.
 3. Press **Import Chrome and Edge extensions**. Swivly copies the
    installed extensions from Chrome, Edge, Brave, and Chromium on this
-   computer.
+   computer into `%APPDATA%\Swivly\chrome-extensions`. This folder is
+   separate from your own extensions and stays when you upgrade Swivly.
 4. Turn each extension on or off with its checkbox. Restart Swivly to
    restart an extension.
+
+To update an imported extension, update it in Chrome or Edge and press
+**Import Chrome and Edge extensions** again. Swivly replaces the old copy
+with the new version and keeps the extension data.
 
 You can also add an extension from the Swivly extensions site at
 https://extensions.swivly.cyou. Open the manager from Settings ->

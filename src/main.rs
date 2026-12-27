@@ -473,6 +473,46 @@ fn extensions_dir() -> PathBuf {
     data_dir().join("extensions")
 }
 
+// Imported Chrome, Edge, Brave, and Chromium extensions get their own folder,
+// away from the user's extension folders. The installer never touches it, so
+// imported extensions stay across upgrades.
+fn chrome_extensions_dir() -> PathBuf {
+    data_dir().join("chrome-extensions")
+}
+
+// Folder ids for imported Chrome extensions look like "chrome-" plus the
+// 32 letter Chrome extension id.
+fn is_chrome_import_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("chrome-") else {
+        return false;
+    };
+    rest.len() == 32 && rest.chars().all(|c| ('a'..='p').contains(&c))
+}
+
+// Every extension folder as (folder id, path). User extensions come first.
+fn extension_folders() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for (root, imported) in [(extensions_dir(), false), (chrome_extensions_dir(), true)] {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(id) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            if imported && !is_chrome_import_id(&id) {
+                continue;
+            }
+            out.push((id, path));
+        }
+    }
+    out
+}
+
 fn disabled_extension_ids() -> Vec<String> {
     fs::read_to_string(data_dir().join("extensions.json"))
         .ok()
@@ -985,30 +1025,26 @@ fn parse_password_csv(text: &str) -> Vec<PasswordEntry> {
     out
 }
 
-// A small script for each tab: fill a saved login into the login form on the
-// same site. It only runs when the site has a saved password.
-fn password_script() -> String {
-    let items = load_passwords();
-    let mut by_host: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    for item in &items {
-        let password = unprotect_secret(&item.secret);
-        if password.is_empty() || item.host.is_empty() {
-            continue;
-        }
-        by_host
-            .entry(item.host.clone())
-            .or_default()
-            .push((item.username.clone(), password));
-    }
+// Pages that may get a saved password: HTTPS, or a page served by this
+// computer. Plain HTTP pages on the network never get a password.
+const PASSWORD_LOCAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+// Build the autofill script for the saved logins (site -> (user, password)).
+fn password_script_for(by_host: &HashMap<String, Vec<(String, String)>>) -> String {
     if by_host.is_empty() {
         return String::new();
     }
-    let data = serde_json::to_string(&by_host).unwrap_or_default();
+    let data = serde_json::to_string(by_host).unwrap_or_default();
+    let local = serde_json::to_string(&PASSWORD_LOCAL_HOSTS).unwrap_or_else(|_| "[]".into());
     let mut js = String::from("(function () {\n  try {\n    var saved = ");
     js.push_str(&data);
+    js.push_str(";\n    var localHosts = ");
+    js.push_str(&local);
     js.push_str(
         r#";
-    var host = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+    var proto = (location.protocol || '').toLowerCase();
+    var host = (location.hostname || '').toLowerCase().replace(/^www\./, '').replace(/^\[|\]$/g, '');
+    if (proto !== 'https:' && localHosts.indexOf(host) === -1) return;
     var entries = saved[host];
     if (!entries || !entries.length) return;
     function setVal(el, value) {
@@ -1052,6 +1088,24 @@ fn password_script() -> String {
 })();"#,
     );
     js
+}
+
+// A small script for each tab: fill a saved login into the login form on the
+// same site. It only runs when the site has a saved password.
+fn password_script() -> String {
+    let items = load_passwords();
+    let mut by_host: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for item in &items {
+        let password = unprotect_secret(&item.secret);
+        if password.is_empty() || item.host.is_empty() {
+            continue;
+        }
+        by_host
+            .entry(item.host.clone())
+            .or_default()
+            .push((item.username.clone(), password));
+    }
+    password_script_for(&by_host)
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,12 +1223,77 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn moved_chrome_path() -> PathBuf {
+    data_dir().join("chrome-extensions-moved.json")
+}
+
+// Move copies from older builds (extensions/chrome-<id>) into the separate
+// imported extensions folder. Returns the ids that moved so WebView2 can
+// load them again from the new path.
+fn migrate_legacy_chrome_extensions() -> Vec<String> {
+    let legacy_root = extensions_dir();
+    let new_root = chrome_extensions_dir();
+    let mut moved = Vec::new();
+    let Ok(entries) = fs::read_dir(&legacy_root) else {
+        return moved;
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if !is_chrome_import_id(&id) || !entry.path().is_dir() {
+            continue;
+        }
+        let dest = new_root.join(&id);
+        if dest.join("manifest.json").is_file() {
+            let _ = fs::remove_dir_all(entry.path());
+            continue;
+        }
+        if fs::create_dir_all(&new_root).is_err() {
+            continue;
+        }
+        if fs::rename(entry.path(), &dest).is_ok()
+            || (copy_dir_all(&entry.path(), &dest).is_ok()
+                && fs::remove_dir_all(entry.path()).is_ok())
+        {
+            moved.push(id);
+        }
+    }
+    if !moved.is_empty() {
+        let mut all: Vec<String> = fs::read_to_string(moved_chrome_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        for id in &moved {
+            if !all.contains(id) {
+                all.push(id.clone());
+            }
+        }
+        if let Ok(text) = serde_json::to_string(&all) {
+            let _ = fs::write(moved_chrome_path(), text);
+        }
+    }
+    moved
+}
+
 // Copy installed Chrome, Edge, Brave, and Chromium extensions into Swivly's
-// extensions folder so WebView2 can load them. Returns the number added.
+// own imported extensions folder. A newer version in Chrome replaces the old
+// copy. The folder name stays the same, so WebView2 keeps the extension data.
+// Returns the number of extensions copied or updated.
 fn import_chrome_extensions() -> Result<usize, String> {
-    let dest_root = extensions_dir();
+    migrate_legacy_chrome_extensions();
+    let dest_root = chrome_extensions_dir();
     fs::create_dir_all(&dest_root).map_err(|e| format!("{e}"))?;
-    let mut added = 0usize;
+    if let Ok(entries) = fs::read_dir(&dest_root) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(".new") || name.ends_with(".old") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+    let mut changed = 0usize;
     for root in chrome_extension_dirs() {
         let Ok(ids) = fs::read_dir(&root) else {
             continue;
@@ -1210,15 +1329,40 @@ fn import_chrome_extensions() -> Result<usize, String> {
             let folder_id = format!("chrome-{}", safe_folder_id(&id_name));
             let dest = dest_root.join(&folder_id);
             if dest.join("manifest.json").is_file() {
+                let old_version = fs::read_to_string(dest.join("manifest.json"))
+                    .ok()
+                    .and_then(|old| serde_json::from_str::<ExtensionManifest>(&old).ok())
+                    .map(|old| old.version)
+                    .unwrap_or_default();
+                if old_version == manifest.version {
+                    continue;
+                }
+            }
+            let temp = dest_root.join(format!("{folder_id}.new"));
+            let backup = dest_root.join(format!("{folder_id}.old"));
+            let _ = fs::remove_dir_all(&temp);
+            let _ = fs::remove_dir_all(&backup);
+            if copy_dir_all(&src, &temp).is_err() {
+                let _ = fs::remove_dir_all(&temp);
                 continue;
             }
-            let _ = fs::remove_dir_all(&dest);
-            if copy_dir_all(&src, &dest).is_ok() {
-                added += 1;
+            let had_dest = dest.exists();
+            if had_dest && fs::rename(&dest, &backup).is_err() {
+                let _ = fs::remove_dir_all(&temp);
+                continue;
             }
+            if fs::rename(&temp, &dest).is_err() {
+                let _ = fs::remove_dir_all(&temp);
+                if had_dest {
+                    let _ = fs::rename(&backup, &dest);
+                }
+                continue;
+            }
+            let _ = fs::remove_dir_all(&backup);
+            changed += 1;
         }
     }
-    Ok(added)
+    Ok(changed)
 }
 
 // WebView2 runs Chrome and Edge extensions itself: content scripts, background
@@ -1381,13 +1525,50 @@ mod native_ext {
     fn sync_inner(webview: &WebView) -> Result<(), String> {
         let profile = profile_of(webview)?;
         let disabled = disabled_extension_ids();
+        let paths: HashMap<String, PathBuf> = extension_folders().into_iter().collect();
         let folders: Vec<(String, PathBuf, String)> = scan_extensions()
             .into_iter()
             .filter(|e| e.native)
-            .map(|e| (e.id.clone(), extensions_dir().join(&e.id), e.name.clone()))
+            .filter_map(|e| {
+                paths
+                    .get(&e.id)
+                    .map(|path| (e.id.clone(), path.clone(), e.name.clone()))
+            })
             .collect();
         let mut map = load_map();
         let mut list = list_extensions(&profile)?;
+
+        // Extensions whose folder moved need a fresh add from the new path.
+        let moved_path = moved_chrome_path();
+        if moved_path.is_file() {
+            let moved: Vec<String> = fs::read_to_string(&moved_path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let _ = fs::remove_file(&moved_path);
+            for folder_id in moved {
+                let mapped = map.remove(&folder_id);
+                let name = folders
+                    .iter()
+                    .find(|f| f.0 == folder_id)
+                    .map(|f| f.2.clone());
+                let stale: Vec<usize> = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        Some(&e.id) == mapped.as_ref()
+                            || (mapped.is_none()
+                                && name.as_deref() == Some(e.name.as_str())
+                                && !map.values().any(|v| v == &e.id))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in stale.into_iter().rev() {
+                    let ext = list.remove(i);
+                    let _ = remove_extension(&ext.obj);
+                }
+            }
+        }
 
         // Drop profile extensions whose folder is gone, and stale map entries.
         let folder_ids: HashSet<String> = folders.iter().map(|f| f.0.clone()).collect();
@@ -1572,17 +1753,8 @@ fn sync_now(account: &Account, snapshot: &Value, local_hash: &str) -> Result<Syn
 fn scan_extensions() -> Vec<ExtensionInfo> {
     let disabled = disabled_extension_ids();
     let mut list = Vec::new();
-    let Ok(entries) = fs::read_dir(extensions_dir()) else {
-        return list;
-    };
-    for entry in entries.flatten() {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let Some(id) = entry.file_name().to_str().map(|s| s.to_string()) else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(entry.path().join("manifest.json")) else {
+    for (id, folder) in extension_folders() {
+        let Ok(text) = fs::read_to_string(folder.join("manifest.json")) else {
             continue;
         };
         let Ok(manifest) = serde_json::from_str::<ExtensionManifest>(&text) else {
@@ -1592,7 +1764,7 @@ fn scan_extensions() -> Vec<ExtensionInfo> {
         for cs in &manifest.content_scripts {
             matches.extend(cs.matches.iter().cloned());
         }
-        let name = resolve_message(&entry.path(), &manifest.name, &manifest.default_locale);
+        let name = resolve_message(&folder, &manifest.name, &manifest.default_locale);
         list.push(ExtensionInfo {
             enabled: !disabled.contains(&id),
             name: if name.trim().is_empty() { id.clone() } else { name },
@@ -1724,17 +1896,10 @@ fn read_extension_file(folder: &std::path::Path, rel: &str) -> String {
 fn extensions_script() -> String {
     let disabled = disabled_extension_ids();
     let mut script = String::new();
-    let Ok(entries) = fs::read_dir(extensions_dir()) else {
-        return script;
-    };
-    for entry in entries.flatten() {
-        let Some(id) = entry.file_name().to_str().map(|s| s.to_string()) else {
-            continue;
-        };
+    for (id, folder) in extension_folders() {
         if disabled.contains(&id) {
             continue;
         }
-        let folder = entry.path();
         let Ok(text) = fs::read_to_string(folder.join("manifest.json")) else {
             continue;
         };
@@ -3453,6 +3618,7 @@ fn main() -> wry::Result<()> {
 
     let ui_proxy = proxy.clone();
     let _ = fs::create_dir_all(webview_data_dir());
+    migrate_legacy_chrome_extensions();
     let mut ui_context = WebContext::new(Some(webview_data_dir()));
     let ui_builder = WebViewBuilder::new_with_web_context(&mut ui_context);
     #[cfg(windows)]
@@ -3823,6 +3989,82 @@ mod tests {
         assert!(locked.starts_with("dpapi:") || locked.starts_with("plain:"));
         assert_eq!(unprotect_secret(&locked), "correct horse");
         assert_eq!(unprotect_secret("dpapi:not-base64!"), "");
+    }
+
+    fn run_password_script(protocol: &str, hostname: &str) -> (String, String) {
+        let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        map.insert(
+            "example.com".to_string(),
+            vec![("me@example.com".to_string(), "secret123".to_string())],
+        );
+        map.insert(
+            "localhost".to_string(),
+            vec![("localuser".to_string(), "localpass".to_string())],
+        );
+        map.insert(
+            "127.0.0.1".to_string(),
+            vec![("ipuser".to_string(), "ippass".to_string())],
+        );
+        map.insert(
+            "::1".to_string(),
+            vec![("v6user".to_string(), "v6pass".to_string())],
+        );
+        let script = password_script_for(&map);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let file = std::env::temp_dir().join(format!("swivly-pw-test-{stamp}.js"));
+        std::fs::write(&file, script).expect("write test script");
+        let out = std::process::Command::new("node")
+            .arg("scripts/password-autofill-harness.mjs")
+            .arg(&file)
+            .arg(protocol)
+            .arg(hostname)
+            .output()
+            .expect("run node");
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: Value = serde_json::from_slice(&out.stdout).expect("harness JSON");
+        (
+            value["username"].as_str().unwrap_or("").to_string(),
+            value["password"].as_str().unwrap_or("").to_string(),
+        )
+    }
+
+    #[test]
+    fn password_autofill_only_runs_on_https_or_localhost() {
+        let (user, pass) = run_password_script("https:", "example.com");
+        assert_eq!(user, "me@example.com");
+        assert_eq!(pass, "secret123");
+        let (user, pass) = run_password_script("https:", "www.example.com");
+        assert_eq!(user, "me@example.com");
+        assert_eq!(pass, "secret123");
+
+        // Plain HTTP on the network never gets a saved password.
+        let (user, pass) = run_password_script("http:", "example.com");
+        assert_eq!(user, "");
+        assert_eq!(pass, "");
+
+        // Plain HTTP on this computer still works.
+        let (user, pass) = run_password_script("http:", "localhost");
+        assert_eq!(user, "localuser");
+        assert_eq!(pass, "localpass");
+        let (user, pass) = run_password_script("http:", "127.0.0.1");
+        assert_eq!(user, "ipuser");
+        assert_eq!(pass, "ippass");
+        let (user, pass) = run_password_script("http:", "[::1]");
+        assert_eq!(user, "v6user");
+        assert_eq!(pass, "v6pass");
+
+        // HTTPS on a site with no saved login fills nothing.
+        let (user, pass) = run_password_script("https:", "other.com");
+        assert_eq!(user, "");
+        assert_eq!(pass, "");
     }
 
     #[test]
