@@ -135,8 +135,10 @@ Extensions are plain folders in `%APPDATA%\Swivly\extensions\`.
 
 **Search with Swivly Search.** Swivly uses https://search.swivly.cyou/?q= as
 its default search engine. The site lives in `Swivly/swivly-search` and runs
-on Cloudflare Pages. It checks a small Swivly site list first, then shows
-web results. Change the engine in Settings -> Search engine.
+on Cloudflare Workers. It checks a small Swivly site list first, then shows
+web results. Swivly AI reads the top results and writes a short answer above
+them using Cloudflare Workers AI. Change the engine in Settings -> Search
+engine.
 
 **Manage extensions on the extensions site.** All extension management
 happens at https://extensions.swivly.cyou (also https://extensions.swivly.bond),
